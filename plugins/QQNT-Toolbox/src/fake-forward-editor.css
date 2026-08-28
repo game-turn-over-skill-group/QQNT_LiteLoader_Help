@@ -1,0 +1,914 @@
+#qqnt-toolbox-fake-forward-editor {
+    --qff-bg: var(--bg_top_light, var(--background-05, var(--background-01, #fff)));
+    --qff-layer: var(--fill_light_primary, var(--background-02, rgba(127, 127, 127, 0.08)));
+    --qff-pane: color-mix(in srgb, var(--qff-layer) 42%, var(--qff-bg));
+    --qff-control: color-mix(in srgb, var(--qff-layer) 78%, var(--qff-bg));
+    --qff-hover: var(--overlay_hover, var(--background-02, rgba(127, 127, 127, 0.12)));
+    --qff-border: var(--border-level-1-color, var(--divider, rgba(127, 127, 127, 0.18)));
+    --qff-text: var(--text-primary, var(--text-01, #1f2329));
+    --qff-muted: var(--text-secondary, var(--text-02, #6b7280));
+    --qff-accent: var(--brand_standard, var(--theme-color, #0099ff));
+    --qff-accent-soft: color-mix(in srgb, var(--qff-accent) 12%, transparent);
+    --qff-danger: var(--text_error, #e5484d);
+    position: fixed;
+    inset: 0;
+    z-index: 7200;
+    -webkit-app-region: no-drag;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    box-sizing: border-box;
+    color: var(--qff-text);
+    background: var(--overlay_mask_dark, rgba(0, 0, 0, 0.42));
+    font: 14px/1.45 var(--font-family, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif);
+    letter-spacing: 0;
+}
+
+#qqnt-toolbox-fake-forward-editor[hidden] {
+    display: none;
+}
+
+#qqnt-toolbox-fake-forward-editor * {
+    box-sizing: border-box;
+    letter-spacing: 0;
+}
+
+.qff-dialog {
+    display: grid;
+    grid-template-rows: auto minmax(0, 1fr) auto;
+    width: min(860px, calc(100vw - 32px));
+    max-height: min(660px, calc(100vh - 48px));
+    overflow: hidden;
+    border: 1px solid var(--qff-border);
+    border-radius: 8px;
+    color: var(--qff-text);
+    background: var(--qff-bg);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.24);
+}
+
+.qff-header,
+.qff-footer {
+    display: flex;
+    align-items: center;
+    min-height: 52px;
+    padding: 0 20px;
+}
+
+.qff-header {
+    justify-content: space-between;
+    border-bottom: 1px solid var(--qff-border);
+}
+
+.qff-title-group {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    gap: 8px;
+}
+
+.qff-title {
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    font-size: 16px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.qff-layer-path {
+    flex: none;
+    padding-left: 9px;
+    border-left: 1px solid var(--qff-border);
+    color: var(--qff-muted);
+    font-size: 12px;
+    white-space: nowrap;
+}
+
+.qff-close {
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    color: inherit;
+    -webkit-text-fill-color: currentColor;
+    background: transparent;
+    font: inherit;
+    cursor: pointer;
+}
+
+.qff-close {
+    font-size: 22px;
+    font-weight: 300;
+}
+
+.qff-close:hover {
+    background: var(--qff-hover);
+}
+
+.qff-close:focus-visible,
+.qff-list-action:focus-visible,
+.qff-button:focus-visible,
+.qff-message:focus-visible,
+.qff-composer-forward-open:focus-visible {
+    outline: 2px solid var(--qff-accent);
+    outline-offset: 1px;
+}
+
+.qff-body {
+    display: grid;
+    grid-template-columns: minmax(260px, 0.8fr) minmax(410px, 1.2fr);
+    min-height: 0;
+}
+
+.qff-list-pane,
+.qff-form {
+    display: grid;
+    min-width: 0;
+    min-height: 0;
+    padding: 14px 16px;
+}
+
+.qff-list-pane {
+    grid-template-rows: auto minmax(160px, 1fr) auto;
+    overflow: hidden;
+    border-right: 1px solid var(--qff-border);
+    background: var(--qff-pane);
+    contain: size;
+}
+
+.qff-form {
+    padding: 16px 20px 18px;
+}
+
+.qff-list-header,
+.qff-list-actions,
+.qff-form-actions,
+.qff-footer-actions {
+    display: flex;
+    align-items: center;
+}
+
+.qff-list-header {
+    justify-content: space-between;
+    min-height: 30px;
+    margin-bottom: 8px;
+}
+
+.qff-list-heading {
+    display: flex;
+    align-items: baseline;
+    min-width: 0;
+    gap: 7px;
+}
+
+.qff-list-title {
+    font-size: 14px;
+    font-weight: 600;
+}
+
+.qff-count,
+.qff-status {
+    color: var(--qff-muted);
+    font-size: 12px;
+}
+
+.qff-list {
+    min-height: 0;
+    margin: 0;
+    padding: 0 2px 0 0;
+    overflow: auto;
+    list-style: none;
+}
+
+.qff-empty {
+    display: grid;
+    place-items: center;
+    height: 100%;
+    min-height: 160px;
+    color: var(--qff-muted);
+    font-size: 13px;
+}
+
+.qff-message {
+    display: grid;
+    grid-template-columns: 34px minmax(0, 1fr);
+    gap: 9px;
+    width: 100%;
+    margin: 0 0 4px;
+    padding: 8px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: inherit;
+    background: transparent;
+    text-align: left;
+    font: inherit;
+    cursor: pointer;
+}
+
+.qff-message:hover {
+    background: var(--qff-hover);
+}
+
+.qff-message[data-kind="forward"] {
+    border-color: color-mix(in srgb, var(--qff-accent) 24%, transparent);
+    background: color-mix(in srgb, var(--qff-accent-soft) 54%, transparent);
+}
+
+.qff-message[data-kind="forward"]:hover {
+    background: color-mix(in srgb, var(--qff-accent) 12%, var(--qff-bg));
+}
+
+.qff-message[data-kind="forward"] .qff-message-text {
+    color: var(--qff-accent);
+    font-weight: 600;
+}
+
+.qff-message[data-incomplete="true"] .qff-message-name {
+    color: var(--qff-muted);
+    font-weight: 500;
+}
+
+.qff-message[aria-selected="true"] {
+    border-color: transparent;
+    background: var(--qff-accent-soft);
+    box-shadow: inset 3px 0 var(--qff-accent);
+}
+
+.qff-avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    object-fit: cover;
+    background: var(--qff-layer);
+}
+
+.qff-forward-avatar {
+    position: relative;
+    display: block;
+    width: 34px;
+    height: 34px;
+    overflow: hidden;
+    border-radius: 6px;
+    color: var(--qff-accent);
+    background: var(--qff-accent-soft);
+}
+
+.qff-forward-avatar > span {
+    position: absolute;
+    width: 17px;
+    height: 12px;
+    border: 1.5px solid currentColor;
+    border-radius: 3px;
+}
+
+.qff-forward-avatar > span:first-child {
+    top: 7px;
+    left: 6px;
+}
+
+.qff-forward-avatar > span:last-child {
+    right: 5px;
+    bottom: 6px;
+    background: color-mix(in srgb, var(--qff-accent-soft) 74%, var(--qff-control));
+}
+
+.qff-message-main,
+.qff-message-meta {
+    min-width: 0;
+}
+
+.qff-message-meta {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+}
+
+.qff-message-name {
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.qff-message-time {
+    flex: none;
+    margin-left: auto;
+    color: var(--qff-muted);
+    font-size: 11px;
+}
+
+.qff-message-text {
+    display: -webkit-box;
+    margin-top: 2px;
+    overflow: hidden;
+    color: var(--qff-muted);
+    font-size: 12px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+}
+
+.qff-list-actions {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 3px;
+    margin-left: 8px;
+}
+
+.qff-list-action {
+    display: inline-grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    border: 1px solid transparent;
+    border-radius: 5px;
+    color: var(--qff-muted);
+    background: transparent;
+    font: 17px/1 var(--font-family, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif);
+    cursor: pointer;
+}
+
+.qff-list-action:not(:disabled) {
+    color: var(--qff-text);
+}
+
+.qff-list-action:hover:not(:disabled) {
+    background: var(--qff-hover);
+}
+
+.qff-list-delete:hover:not(:disabled) {
+    color: var(--qff-danger);
+    background: color-mix(in srgb, var(--qff-danger) 10%, transparent);
+}
+
+.qff-list-action:disabled {
+    opacity: 0.32;
+    cursor: default;
+}
+
+.qff-list-footer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+    padding-top: 12px;
+    border-top: 1px solid var(--qff-border);
+}
+
+.qff-list-footer .qff-button {
+    width: 100%;
+    min-width: 0;
+    padding-right: 8px;
+    padding-left: 8px;
+}
+
+.qff-form {
+    align-content: start;
+    gap: 12px;
+    overflow: auto;
+}
+
+.qff-editor-summary {
+    display: grid;
+    gap: 2px;
+    min-width: 0;
+    padding-bottom: 10px;
+    border-bottom: 1px solid var(--qff-border);
+}
+
+.qff-editor-mode {
+    overflow: hidden;
+    font-size: 14px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.qff-editor-guide {
+    display: -webkit-box;
+    overflow: hidden;
+    color: var(--qff-muted);
+    font-size: 12px;
+    line-height: 18px;
+    white-space: normal;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+}
+
+.qff-field,
+.qff-field-row {
+    display: grid;
+    min-width: 0;
+}
+
+.qff-field {
+    gap: 5px;
+}
+
+.qff-field-row {
+    grid-template-columns: 1fr 1fr;
+    gap: 10px;
+}
+
+.qff-label {
+    color: var(--qff-muted);
+    font-size: 12px;
+    line-height: 18px;
+}
+
+.qff-time-row {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    min-width: 0;
+    gap: 10px;
+}
+
+.qff-date-field,
+.qff-clock-field {
+    width: 100%;
+}
+
+.qff-input,
+.qff-composer {
+    width: 100%;
+    outline: 0;
+    color: var(--qff-text) !important;
+    -webkit-text-fill-color: var(--qff-text) !important;
+    caret-color: var(--qff-text);
+    font: inherit;
+}
+
+.qff-input {
+    height: 34px;
+    padding: 0 10px;
+    border: 1px solid var(--qff-border);
+    border-radius: 6px;
+    background: var(--qff-control) !important;
+}
+
+.qff-input[type="date"],
+.qff-input[type="time"] {
+    color-scheme: inherit;
+}
+
+.qff-composer-shell {
+    overflow: hidden;
+    border: 1px solid var(--qff-border);
+    border-radius: 6px;
+    background: var(--qff-control);
+}
+
+.qff-composer {
+    height: 194px;
+    min-height: 194px;
+    max-height: 194px;
+    padding: 10px 11px;
+    border: 0;
+    background: transparent !important;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    cursor: text;
+}
+
+.qff-composer-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    min-height: 34px;
+    padding-top: 2px;
+}
+
+.qff-composer-insert-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.qff-composer-image {
+    position: relative;
+    display: inline-grid;
+    width: 88px;
+    height: 88px;
+    margin: 3px 7px 3px 0;
+    overflow: hidden;
+    border: 1px solid var(--qff-border);
+    border-radius: 6px;
+    background: var(--qff-layer);
+    vertical-align: middle;
+    cursor: grab;
+    user-select: none;
+}
+
+.qff-composer-image:active {
+    cursor: grabbing;
+}
+
+.qff-composer-image[data-pending="true"] {
+    opacity: 0.62;
+}
+
+.qff-composer-image-dragging {
+    opacity: 0.35;
+}
+
+.qff-composer-attachment {
+    position: relative;
+    display: grid;
+    grid-template-columns: 42px minmax(0, 1fr);
+    align-items: center;
+    gap: 10px;
+    width: min(100%, 360px);
+    min-height: 60px;
+    margin: 3px 0;
+    padding: 9px 38px 9px 10px;
+    border: 1px solid var(--qff-border);
+    border-radius: 6px;
+    background: var(--qff-layer);
+    vertical-align: middle;
+    user-select: none;
+}
+
+.qff-composer-attachment[data-pending="true"] {
+    opacity: 0.62;
+}
+
+.qff-composer-forward {
+    position: relative;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 28px;
+    align-items: center;
+    gap: 3px;
+    width: min(100%, 390px);
+    min-height: 68px;
+    margin: 3px 0;
+    padding: 4px 6px 4px 4px;
+    border: 1px solid var(--qff-border);
+    border-radius: 6px;
+    background: var(--qff-layer);
+    vertical-align: middle;
+    cursor: pointer;
+    user-select: none;
+}
+
+.qff-composer-forward:hover,
+.qff-composer-forward:focus-within {
+    background: var(--qff-hover);
+}
+
+.qff-composer-forward-open {
+    display: grid;
+    grid-template-columns: 42px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    min-width: 0;
+    min-height: 58px;
+    padding: 5px 4px 5px 6px;
+    border: 0;
+    border-radius: 5px;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.qff-composer-forward-icon {
+    position: relative;
+    display: block;
+    width: 40px;
+    height: 40px;
+    border-radius: 5px;
+    color: var(--qff-accent);
+    background: var(--qff-accent-soft);
+}
+
+.qff-composer-forward-icon > span {
+    position: absolute;
+    width: 19px;
+    height: 14px;
+    border: 1.5px solid currentColor;
+    border-radius: 4px;
+}
+
+.qff-composer-forward-icon > span:first-child {
+    top: 9px;
+    left: 8px;
+}
+
+.qff-composer-forward-icon > span:last-child {
+    right: 8px;
+    bottom: 8px;
+    background: color-mix(in srgb, var(--qff-accent-soft) 70%, var(--qff-control));
+}
+
+.qff-composer-forward-details,
+.qff-composer-forward-name,
+.qff-composer-forward-meta {
+    display: block;
+    min-width: 0;
+}
+
+.qff-composer-forward-name {
+    font-weight: 600;
+}
+
+.qff-composer-forward-meta {
+    display: -webkit-box;
+    margin-top: 3px;
+    overflow: hidden;
+    color: var(--qff-muted);
+    font-size: 11px;
+    overflow-wrap: anywhere;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+}
+
+.qff-composer-forward-edit {
+    color: var(--qff-muted);
+    font-size: 12px;
+}
+
+.qff-composer-forward:hover .qff-composer-forward-edit {
+    color: var(--qff-accent);
+}
+
+.qff-composer-attachment-icon {
+    display: grid;
+    place-items: center;
+    width: 40px;
+    height: 40px;
+    border-radius: 5px;
+    color: var(--qff-muted);
+    background: var(--qff-hover);
+    font-size: 9px;
+    font-weight: 600;
+}
+
+.qff-composer-attachment[data-type="video"] .qff-composer-attachment-icon {
+    font-size: 16px;
+}
+
+.qff-composer-attachment-details,
+.qff-composer-attachment-name,
+.qff-composer-attachment-meta {
+    display: block;
+    min-width: 0;
+}
+
+.qff-composer-attachment-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.qff-composer-attachment-meta {
+    margin-top: 3px;
+    color: var(--qff-muted);
+    font-size: 11px;
+}
+
+.qff-composer-image-preview {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    background: var(--qff-layer);
+}
+
+.qff-composer-image-remove {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.62);
+    font: 16px/1 sans-serif;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 120ms ease;
+}
+
+.qff-composer-image:hover .qff-composer-image-remove,
+.qff-composer-image:focus-within .qff-composer-image-remove {
+    opacity: 1;
+}
+
+.qff-composer-image-remove:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+.qff-composer-attachment .qff-composer-attachment-remove {
+    top: 18px;
+    right: 8px;
+    color: var(--qff-muted);
+    background: transparent;
+    opacity: 1;
+}
+
+.qff-composer-forward .qff-composer-forward-remove {
+    position: static;
+    width: 26px;
+    height: 26px;
+    color: var(--qff-muted);
+    background: transparent;
+    opacity: 1;
+}
+
+.qff-composer-forward .qff-composer-forward-remove:hover {
+    color: var(--qff-text);
+    background: var(--qff-layer);
+}
+
+.qff-composer-attachment .qff-composer-attachment-remove:hover {
+    color: var(--qff-text);
+    background: var(--qff-hover);
+}
+
+.qff-input:focus,
+.qff-composer-shell:focus-within {
+    border-color: var(--qff-accent);
+    box-shadow: 0 0 0 1px var(--qff-accent-soft);
+}
+
+.qff-composer[contenteditable="false"] {
+    opacity: 0.65;
+    cursor: default;
+}
+
+.qff-form-actions {
+    flex: none;
+    justify-content: flex-end;
+    gap: 6px;
+}
+
+.qff-button {
+    min-width: 68px;
+    height: 32px;
+    padding: 0 14px;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    color: inherit;
+    -webkit-text-fill-color: currentColor;
+    background: var(--qff-layer);
+    font: inherit;
+    cursor: pointer;
+}
+
+.qff-button:hover:not(:disabled) {
+    background: var(--qff-hover);
+}
+
+.qff-button.qff-primary {
+    border-color: var(--qff-accent);
+    color: #fff;
+    -webkit-text-fill-color: #fff;
+    background: var(--qff-accent);
+}
+
+.qff-button.qff-commit {
+    min-width: 64px;
+}
+
+.qff-button.qff-file-button {
+    min-width: 74px;
+}
+
+.qff-button.qff-nested-button:not(:disabled) {
+    border-color: color-mix(in srgb, var(--qff-accent) 32%, var(--qff-border));
+    color: var(--qff-accent);
+    -webkit-text-fill-color: var(--qff-accent);
+    background: var(--qff-accent-soft);
+}
+
+.qff-button.qff-nested-button:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--qff-accent) 18%, var(--qff-bg));
+}
+
+.qff-button:disabled {
+    opacity: 0.45;
+    cursor: default;
+}
+
+.qff-footer {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    justify-content: space-between;
+    gap: 16px;
+    border-top: 1px solid var(--qff-border);
+}
+
+.qff-status {
+    width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.qff-status[data-kind="error"] {
+    color: var(--qff-danger);
+}
+
+.qff-footer-actions {
+    flex: none;
+    gap: 6px;
+}
+
+@media (max-height: 620px) {
+    .qff-composer {
+        height: 166px;
+        min-height: 166px;
+        max-height: 166px;
+    }
+}
+
+@media (max-width: 720px) {
+    #qqnt-toolbox-fake-forward-editor {
+        padding: 12px;
+    }
+
+    .qff-dialog {
+        width: calc(100vw - 24px);
+        max-height: calc(100vh - 24px);
+    }
+
+    .qff-body {
+        grid-template-columns: 1fr;
+        overflow: auto;
+    }
+
+    .qff-list-pane {
+        min-height: 220px;
+        border-right: 0;
+        border-bottom: 1px solid var(--qff-border);
+    }
+
+    .qff-form {
+        overflow: visible;
+    }
+}
+
+@media (max-width: 460px) {
+    .qff-header,
+    .qff-footer {
+        padding-right: 12px;
+        padding-left: 12px;
+    }
+
+    .qff-layer-path {
+        max-width: 38vw;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+
+    .qff-field-row,
+    .qff-time-row {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .qff-composer-toolbar {
+        align-items: stretch;
+        flex-direction: column;
+        gap: 6px;
+    }
+
+    .qff-composer-insert-actions,
+    .qff-form-actions {
+        display: grid;
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+
+    .qff-composer-insert-actions {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .qff-composer-insert-actions .qff-button,
+    .qff-form-actions .qff-button {
+        width: 100%;
+        min-width: 0;
+        padding-right: 8px;
+        padding-left: 8px;
+    }
+
+    .qff-form-actions .qff-button[hidden] + .qff-button {
+        grid-column: 1 / -1;
+    }
+}

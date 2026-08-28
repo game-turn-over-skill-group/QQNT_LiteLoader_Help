@@ -1,0 +1,616 @@
+#qqnt-toolbox-local-sticker-panel {
+    --qls-width: 350px;
+    --qls-height: 420px;
+    --qls-columns: 6;
+    --qls-bg: var(--bg_top_light, var(--background-05, var(--background-01, #ffffff)));
+    --qls-layer: var(--fill_light_primary, var(--background-02, rgba(127, 127, 127, 0.08)));
+    --qls-hover: var(--overlay_hover, rgba(127, 127, 127, 0.12));
+    --qls-pressed: var(--overlay_pressed, rgba(127, 127, 127, 0.18));
+    --qls-border: var(--border-level-1-color, var(--divider, rgba(127, 127, 127, 0.18)));
+    --qls-text: var(--text-primary, var(--text-01, #1f2329));
+    --qls-muted: var(--text-secondary, var(--text-02, #6b7280));
+    --qls-accent: var(--brand_standard, var(--theme-color, #0099ff));
+    position: fixed;
+    z-index: 6800;
+    -webkit-app-region: no-drag;
+    display: grid;
+    grid-template-rows: 42px minmax(0, 1fr) 42px;
+    width: min(var(--qls-width), calc(100vw - 16px));
+    height: min(var(--qls-height), calc(100vh - 16px));
+    min-width: 0;
+    min-height: 0;
+    overflow: hidden;
+    box-sizing: border-box;
+    border: 1px solid var(--qls-border);
+    border-radius: 8px;
+    color: var(--qls-text);
+    background: var(--qls-bg);
+    box-shadow: var(--shadow-bg-middle-primary, 0 12px 36px rgba(0, 0, 0, 0.2));
+    font: 13px/1.4 var(--font-family, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif);
+    letter-spacing: 0;
+    user-select: none;
+}
+
+#qqnt-toolbox-local-sticker-panel[hidden] {
+    display: none;
+}
+
+#qqnt-toolbox-local-sticker-panel * {
+    box-sizing: border-box;
+    letter-spacing: 0;
+}
+
+.qls-header {
+    display: flex;
+    align-items: center;
+    min-width: 0;
+    padding: 0 13px;
+    border-bottom: 1px solid var(--qls-border);
+}
+
+.qls-title {
+    min-width: 0;
+    max-height: 3.2em;
+    overflow: hidden;
+    font-size: 13px;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: normal;
+    line-height: 1.35;
+    word-break: break-word;
+}
+
+.qls-title[data-notice] {
+    line-height: 1.25;
+    font-weight: 500;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.qls-title[data-notice="success"] {
+    color: var(--qls-accent);
+}
+
+.qls-title[data-notice="error"] {
+    color: var(--text_error, #e5484d);
+}
+
+/* 右侧独立提示条：不遮挡左上角分组名/数量，margin-left:auto 推到 header 右侧 */
+.qls-notice {
+    margin-left: auto;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 12px;
+    line-height: 1.4;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 55%;
+    transition: opacity .3s ease;
+    flex: 0 0 auto;
+}
+
+.qls-notice[data-notice="success"] {
+    color: var(--qls-accent, #12b7f5);
+    background: rgba(18, 183, 245, 0.10);
+}
+
+.qls-notice[data-notice="error"] {
+    color: var(--text_error, #e5484d);
+    background: rgba(229, 72, 77, 0.10);
+}
+
+.qls-pack-count {
+    margin-left: 7px;
+    color: var(--qls-muted);
+    font-size: 11px;
+    font-weight: 400;
+}
+
+.qls-content {
+    min-width: 0;
+    min-height: 0;
+    overflow-x: hidden;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+}
+
+.qls-grid {
+    display: grid;
+    grid-template-columns: repeat(var(--qls-columns), minmax(0, 1fr));
+    gap: 7px;
+    width: 100%;
+    padding: 10px;
+}
+
+.qls-sticker {
+    position: relative;
+    display: grid;
+    place-items: center;
+    width: 100%;
+    min-width: 0;
+    aspect-ratio: 1;
+    padding: 4px;
+    overflow: hidden;
+    border: 0;
+    border-radius: 6px;
+    outline: 0;
+    color: var(--qls-muted);
+    background: transparent;
+    cursor: pointer;
+}
+
+/* 有诊断信息时允许 tooltip 溢出显示（::before 定位在按钮上方） */
+.qls-sticker[data-diagnostic] {
+    overflow: visible !important;
+}
+
+.qls-sticker:hover {
+    background: var(--qls-hover);
+}
+
+/* 鼠标悬停预览：贴纸原地放大，显示原图（GIF 会动） */
+.qls-sticker[data-previewing] {
+    transform: scale(1.32);
+    z-index: 20;
+    background: var(--qls-bg);
+    border-radius: 8px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.28);
+}
+.qls-sticker {
+    transition: transform 140ms ease, box-shadow 140ms ease, background 140ms ease;
+}
+/* 拖拽中禁止放大（保持正常尺寸，便于感知位移） */
+.qls-sticker[data-dragging="true"],
+.qls-sticker[data-dragging="true"][data-previewing] {
+    transform: none !important;
+    z-index: auto;
+    box-shadow: none;
+}
+.qls-sticker[data-previewing] img,
+.qls-sticker[data-previewing] video {
+    border-radius: 6px;
+}
+
+/* ===== 批量选取 ===== */
+/* 已选中的贴纸：高亮描边 + 右上角勾选角标 */
+.qls-sticker[data-selected="true"] {
+    outline: 2px solid var(--qls-accent, #12b7f5);
+    outline-offset: -2px;
+    background: color-mix(in srgb, var(--qls-accent, #12b7f5) 14%, transparent);
+}
+.qls-sticker[data-selected="true"]::after {
+    content: "✓";
+    position: absolute;
+    top: 2px;
+    right: 2px;
+    z-index: 3;
+    display: grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border-radius: 50%;
+    background: var(--qls-accent, #12b7f5);
+    color: #fff;
+    font-size: 11px;
+    font-weight: 700;
+    line-height: 1;
+}
+/* 批量模式下禁用悬停放大（避免误判/便于连续点选） */
+#qqnt-toolbox-local-sticker-panel[data-batch-mode="true"] .qls-sticker[data-previewing],
+.qls-sticker[data-batch-mode="true"][data-previewing] {
+    transform: none !important;
+    z-index: auto;
+    box-shadow: none;
+}
+/* 批量操作条 */
+.qls-batch-bar button {
+    font: 12px/1.2 "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+}
+.qls-batch-bar button:hover {
+    filter: brightness(1.06);
+}
+
+.qls-sticker:active {
+    background: var(--qls-pressed);
+}
+
+.qls-sticker:focus-visible,
+.qls-pack:focus-visible,
+.qls-tool:focus-visible,
+.qls-empty-action:focus-visible {
+    outline: 2px solid var(--qls-accent);
+    outline-offset: -2px;
+}
+
+.qls-sticker img,
+.qls-sticker video {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 120ms ease;
+}
+
+.qls-sticker[data-loaded="true"] img,
+.qls-sticker[data-loaded="true"] video {
+    opacity: 1;
+}
+
+.qls-sticker[data-error="true"]::after {
+    content: "?";
+    display: grid;
+    place-items: center;
+    width: 28px;
+    height: 28px;
+    border: 1px solid var(--qls-border);
+    border-radius: 6px;
+    color: var(--qls-muted);
+}
+
+.qls-sticker[data-error="true"][data-diagnostic] {
+    position: relative;
+    overflow: visible;
+    z-index: 2147483647;
+}
+
+.qls-tooltip-float {
+    position: fixed;
+    z-index: 2147483647;
+    max-width: min(520px, 60vw);
+    padding: 12px 14px;
+    border-radius: 8px;
+    font: 12px/1.55 "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    color: #ffffff;
+    background: rgba(24, 26, 32, .97);
+    border: 1px solid rgba(255, 255, 255, .08);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, .45);
+    white-space: pre-wrap;
+    word-break: break-all;
+    overflow-wrap: anywhere;
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 120ms ease;
+}
+
+.qls-tooltip-float[data-visible="true"] {
+    opacity: 1;
+}
+
+.qls-sticker[data-error="true"][data-diagnostic]:hover {
+    overflow: visible;
+}
+
+.qls-sticker[data-error="true"] img,
+.qls-sticker[data-error="true"] video {
+    display: none;
+}
+
+.qls-empty {
+    display: grid;
+    place-content: center;
+    justify-items: center;
+    min-height: 100%;
+    gap: 12px;
+    padding: 24px;
+    color: var(--qls-muted);
+    text-align: center;
+}
+
+.qls-empty-text {
+    max-width: 260px;
+    overflow-wrap: anywhere;
+}
+
+.qls-empty-action {
+    min-width: 76px;
+    height: 30px;
+    padding: 0 13px;
+    border: 1px solid var(--qls-border);
+    border-radius: 6px;
+    color: var(--qls-text);
+    background: var(--qls-layer);
+    font: inherit;
+    cursor: pointer;
+}
+
+.qls-empty-action:hover {
+    background: var(--qls-hover);
+}
+
+#qqnt-toolbox-local-sticker-panel[data-loading="true"] .qls-empty-text::before {
+    content: "";
+    display: block;
+    width: 20px;
+    height: 20px;
+    margin: 0 auto 12px;
+    border: 2px solid color-mix(in srgb, var(--qls-muted) 25%, transparent);
+    border-top-color: var(--qls-muted);
+    border-radius: 50%;
+    animation: qls-spin 700ms linear infinite;
+}
+
+.qls-bar {
+    display: flex;
+    align-items: stretch;
+    min-width: 0;
+    border-top: 1px solid var(--qls-border);
+    background: color-mix(in srgb, var(--qls-layer) 55%, var(--qls-bg));
+}
+
+.qls-pack-list {
+    display: flex;
+    align-items: center;
+    flex: 1;
+    min-width: 0;
+    gap: 2px;
+    padding: 4px 5px;
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+}
+
+.qls-pack-list::-webkit-scrollbar {
+    display: none;
+}
+
+.qls-pack,
+.qls-tool {
+    position: relative;
+    display: inline-grid;
+    place-items: center;
+    flex: none;
+    width: 32px;
+    height: 32px;
+    padding: 4px;
+    overflow: hidden;
+    border: 0;
+    border-radius: 6px;
+    outline: 0;
+    color: var(--qls-muted);
+    background: transparent;
+    cursor: pointer;
+}
+
+.qls-pack:hover,
+.qls-tool:hover {
+    color: var(--qls-text);
+    background: var(--qls-hover);
+}
+
+/* 正常鼠标悬停分组：轻微放大增强切换感知（拖拽悬停时用更强的 data-drop-target 放大） */
+.qls-pack:hover {
+    transform: scale(1.3);
+    z-index: 20;
+    overflow: visible;
+    border-radius: 8px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.2);
+}
+
+.qls-pack[data-active="true"] {
+    color: var(--qls-accent);
+    background: color-mix(in srgb, var(--qls-accent) 12%, transparent);
+}
+
+.qls-pack[data-active="true"]::after {
+    content: "";
+    position: absolute;
+    right: 5px;
+    bottom: 2px;
+    left: 5px;
+    height: 2px;
+    border-radius: 2px;
+    background: var(--qls-accent);
+}
+
+/* 拖拽贴纸悬停到分组按钮时：放大 + 高亮提示可放入该分组 */
+.qls-pack[data-drop-target="true"] {
+    transform: scale(1.45);
+    z-index: 30;
+    overflow: visible;
+    color: var(--qls-accent);
+    background: color-mix(in srgb, var(--qls-accent) 26%, transparent);
+    box-shadow: 0 0 0 2px var(--qls-accent), 0 4px 14px rgba(0, 0, 0, 0.25);
+    border-radius: 8px;
+}
+.qls-pack {
+    transition: transform 120ms ease, box-shadow 120ms ease, background 120ms ease;
+}
+/* 拖拽悬停分组的 tooltip 提示 */
+.qls-pack[data-drop-target="true"]::before {
+    content: attr(data-drop-label);
+    position: absolute;
+    left: 50%;
+    top: -30px;
+    transform: translateX(-50%);
+    z-index: 40;
+    padding: 3px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    color: #fff;
+    background: rgba(0, 0, 0, 0.72);
+    white-space: nowrap;
+    pointer-events: none;
+}
+
+.qls-pack img,
+.qls-pack video {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    pointer-events: none;
+}
+
+.qls-pack:not(:has(img, video))::before {
+    content: attr(data-fallback);
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.qls-actions {
+    display: flex;
+    align-items: center;
+    flex: none;
+    gap: 1px;
+    padding: 4px 5px;
+    border-left: 1px solid var(--qls-border);
+}
+
+.qls-tool svg {
+    width: 18px;
+    height: 18px;
+    pointer-events: none;
+}
+
+#qqnt-toolbox-local-sticker-panel[data-busy="true"] {
+    pointer-events: none;
+}
+
+@keyframes qls-spin {
+    to {
+        transform: rotate(360deg);
+    }
+}
+
+.qls-sticker[data-dragging="true"] {
+    opacity: .32;
+    cursor: grabbing;
+}
+
+.qls-grid[data-dragging="true"] .qls-sticker {
+    cursor: grabbing;
+}
+
+.qls-reorder-ghost {
+    position: fixed;
+    z-index: 6900;
+    padding: 4px;
+    overflow: hidden;
+    border: 1px solid var(--qls-border);
+    border-radius: 6px;
+    background: var(--qls-bg);
+    box-shadow: 0 10px 30px rgba(0, 0, 0, .24);
+    opacity: .6; /* 拖拽中的表情半透明，便于看清下方分组 */
+    pointer-events: none;
+    will-change: transform;
+}
+
+.qls-reorder-ghost img,
+.qls-reorder-ghost video {
+    display: block;
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    opacity: 1;
+}
+
+.qls-sticker-menu {
+    position: fixed;
+    z-index: 6901;
+    min-width: 136px;
+    padding: 4px;
+    border: 1px solid var(--border-level-1-color, var(--divider, rgba(127, 127, 127, .18)));
+    border-radius: 8px;
+    background: var(--bg_top_light, var(--background-05, var(--background-01, #ffffff)));
+    color: var(--text-primary, var(--text-01, #1f2329));
+    box-shadow: var(--shadow-bg-middle-primary, 0 10px 30px rgba(0, 0, 0, .24));
+    font: 13px/1.4 var(--font-family, "Microsoft YaHei UI", "Microsoft YaHei", sans-serif);
+}
+
+.qls-sticker-menu-item {
+    display: block;
+    width: 100%;
+    height: 30px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: 5px;
+    outline: 0;
+    color: inherit;
+    background: transparent;
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.qls-sticker-menu-item:hover,
+.qls-sticker-menu-item:focus-visible {
+    background: var(--overlay_hover, rgba(127, 127, 127, .12));
+}
+
+.qls-sticker-menu-item.qls-danger {
+    color: var(--text_error, #e5484d);
+}
+
+.qls-sticker-menu-item.qls-danger:hover {
+    background: color-mix(in srgb, var(--text_error, #e5484d) 14%, transparent);
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .qls-sticker img,
+    .qls-sticker video {
+        transition: none;
+    }
+
+    #qqnt-toolbox-local-sticker-panel[data-loading="true"] .qls-empty-text::before {
+        animation-duration: 1.4s;
+    }
+}
+
+/* ===========================================================
+ * 聊天图片右键 → 浮动小按钮“✙ 添加到本地贴纸”
+ * （Electron 原生菜单被 QQ DOM custom menu 遮挡，所以在渲染端画一个）
+ * =========================================================== */
+.qls-sticker-add-floating {
+    position: fixed;
+    z-index: 2147483647;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 7px 13px;
+    border-radius: 8px;
+    font: 13px/1.4 "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    color: var(--text-primary, #1f2329);
+    background: var(--bg_top_light, #ffffff);
+    border: 1px solid var(--border-level-1-color, rgba(127, 127, 127, .22));
+    box-shadow: 0 10px 26px rgba(0, 0, 0, .28);
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    opacity: 0;
+    transform: translateY(4px);
+    transition: opacity 120ms ease, transform 120ms ease, box-shadow 120ms ease, background 120ms ease;
+    pointer-events: auto;
+}
+
+.qls-sticker-add-floating[data-visible="true"] {
+    opacity: 1;
+    transform: translateY(0);
+}
+
+.qls-sticker-add-floating:hover,
+.qls-sticker-add-floating:focus-visible {
+    background: var(--overlay_hover, #f2f4f7);
+    box-shadow: 0 14px 32px rgba(0, 0, 0, .34);
+}
+
+.qls-sticker-add-floating:active {
+    background: var(--overlay_pressed, #e6e8ec);
+    transform: translateY(1px);
+}
+
+.qls-sticker-add-floating[data-leaving="true"] {
+    opacity: 0;
+    transform: translateY(-2px);
+    pointer-events: none;
+}
+
+.qls-sticker-add-floating-icon {
+    font-size: 14px;
+    color: var(--brand_theme, #12b7f5);
+    line-height: 1;
+}
