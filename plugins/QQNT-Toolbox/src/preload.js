@@ -35,6 +35,7 @@ const CHANNEL_UPDATE_LOCAL_STICKER_PACK_ORDER = 'qqnt-toolbox:update-local-stick
 const CHANNEL_UPDATE_LOCAL_STICKER_ORDER = 'qqnt-toolbox:update-local-sticker-order';
 const CHANNEL_MOVE_LOCAL_STICKER_TO_PACK = 'qqnt-toolbox:move-local-sticker-to-pack';
 const CHANNEL_RENAME_LOCAL_STICKER = 'qqnt-toolbox:rename-local-sticker';
+const CHANNEL_RENAME_LOCAL_STICKER_PACK = 'qqnt-toolbox:rename-local-sticker-pack';
 const CHANNEL_REMOVE_LOCAL_STICKER_FROM_RECENT = 'qqnt-toolbox:remove-local-sticker-from-recent';
 const CHANNEL_CLEAR_LOCAL_STICKER_RECENT = 'qqnt-toolbox:clear-local-sticker-recent';
 const CHANNEL_READ_LOCAL_STICKER_BLOB = 'qqnt-toolbox:read-local-sticker-blob';
@@ -111,6 +112,8 @@ contextBridge.exposeInMainWorld('qqnt_toolbox', {
         ipcRenderer.invoke(CHANNEL_MOVE_LOCAL_STICKER_TO_PACK, payload),
     renameLocalSticker: payload =>
         ipcRenderer.invoke(CHANNEL_RENAME_LOCAL_STICKER, payload),
+    renameLocalStickerPack: (packPath, newName, accountUin = '') =>
+        ipcRenderer.invoke(CHANNEL_RENAME_LOCAL_STICKER_PACK, packPath, newName, accountUin),
     removeLocalStickerFromRecent: (filePath, accountUin = '') =>
         ipcRenderer.invoke(CHANNEL_REMOVE_LOCAL_STICKER_FROM_RECENT, filePath, accountUin),
     clearLocalStickerRecent: (accountUin = '') =>
@@ -120,6 +123,16 @@ contextBridge.exposeInMainWorld('qqnt_toolbox', {
     copyLocalStickerImage: filePath => ipcRenderer.invoke(CHANNEL_COPY_LOCAL_STICKER_IMAGE, filePath),
     copyLocalStickerPng: args => ipcRenderer.invoke(CHANNEL_COPY_LOCAL_STICKER_PNG, args),
     exportLocalStickerFiles: filePaths => ipcRenderer.invoke(CHANNEL_EXPORT_LOCAL_STICKER_FILES, filePaths),
+    saveLocalStickerFileAs: payload => ipcRenderer.invoke('qqnt-toolbox:save-sticker-image-as', payload),
+    ensureImageOriginal: payload => ipcRenderer.invoke('qqnt-toolbox:ensure-image-original', payload),
+    checkImageOriginalsExist: paths => ipcRenderer.invoke('qqnt-toolbox:check-image-originals-exist', paths),
+    getNetCapture: () => ipcRenderer.invoke('qqnt-toolbox:get-net-capture'),
+    watchImageDir: dir => ipcRenderer.invoke('qqnt-toolbox:watch-image-dir', dir),
+    onImageDirCreated: (cb) => {
+        ipcRenderer.on('qqnt-toolbox:image-dir-created', (_event, payload) => {
+            try { if (typeof cb === 'function') cb(payload); } catch { /* ignore */ }
+        });
+    },
     deleteLocalStickerThumbnail: filePath => ipcRenderer.invoke(CHANNEL_DELETE_LOCAL_STICKER_THUMBNAIL, filePath),
     saveLocalStickerThumbnail: (originalPath, thumbnailBase64) =>
         ipcRenderer.invoke(CHANNEL_SAVE_LOCAL_STICKER_THUMBNAIL, originalPath, thumbnailBase64),

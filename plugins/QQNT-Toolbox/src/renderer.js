@@ -21,6 +21,9 @@ import {
     createLocalStickerController,
     findProseMirrorEditor
 } from './local-sticker-panel.js';
+// 注意：本地贴纸是一个模块图，由 local-sticker-panel.js 统一加载。
+// 它按功能拆在 src/local-sticker/ 子目录（config / bridge / dlog /
+// path-utils / image-cache / svg-icons），每个子模块的作用见各自文件头注释。
 import { createLocalStickerManager } from './local-sticker-manager.js';
 import {
     createMessageImageController,
@@ -34,6 +37,8 @@ import {
 } from './reply-at-control.js';
 import './qr-result-dialog.js';
 import './toolbox-scrollbars.js';
+// 调试日志运行时配置（由设置面板"本地贴纸 → 调试日志"开关与级别实时驱动）
+import { configureDebugLog } from './local-sticker/dlog.js';
 
 let initializeToolboxSettings = async () => {};
 let handleToolboxVueComponentMount = () => {};
@@ -171,9 +176,13 @@ let handleToolboxVueComponentMount = () => {};
             alwaysShowReloadOption: false,
             suggestionEnabled: true,
             viewerEnabled: false,
+            msgBatchSelectEnabled: true,
             telegramBotToken: '',
             ffmpegPath: '',
-            tgsToGifPath: ''
+            tgsToGifPath: '',
+            // 调试日志：开关（默认开）与级别（'info' 全写 / 'error' 只写错误）
+            debugLogEnabled: true,
+            debugLogLevel: 'error'
         },
         voiceMessage: {
             enabled: false,
@@ -382,6 +391,11 @@ let handleToolboxVueComponentMount = () => {};
     }
     window.__qqntToolboxRendererInstalled = true;
 
+    // ================================================================
+    // 配置 / 面板状态 / 面板定位工具
+    // 渲染端配置的归一化、桥接口获取、聊天滚动保护、各功能控制器获取，
+    // 以及面板开关状态 / 分组展开 / 浮动位置的处理。
+    // ================================================================
     function text(value) {
         return value;
     }
@@ -1017,6 +1031,10 @@ let handleToolboxVueComponentMount = () => {};
         return position;
     }
 
+// ================================================================
+// 样式注入（面板 / 设置页样式）
+// 把面板与设置页所需的 CSS 注入到页面，并负责主题色、滚动条等。
+// ================================================================
     function injectStyle() {
         if (document.getElementById(STYLE_ID)) {
             return;
@@ -1814,6 +1832,11 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         });
     }
 
+    // ================================================================
+    // 设置面板构建（UI 工厂函数）
+    // 创建全部设置项（开关 / 选择 / 文本 / 数字 / 快捷键 / 颜色等），
+    // 组装成面板的各功能分组，并处理快捷键捕获、配置读写等。
+    // ================================================================
     function createElement(tagName, className, textContent) {
         const element = document.createElement(tagName);
         if (className) {
@@ -2392,6 +2415,19 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         return [document.getElementById(PANEL_ID), document.getElementById(SETTINGS_ID)].filter(Boolean);
     }
 
+    // ================================================================
+    // 调试日志配置同步（本地贴纸 → 调试日志）
+    // 每次配置刷新时把 localStickers.debugLogEnabled / debugLogLevel
+    // 同步给 dlog 模块，实现开关与级别的实时生效（无需重启）。
+    // ================================================================
+    function syncDebugLogConfig() {
+        const stickerLog = currentConfig?.localStickers || {};
+        configureDebugLog({
+            enabled: stickerLog.debugLogEnabled !== false,
+            level: stickerLog.debugLogLevel === 'info' ? 'info' : 'error'
+        });
+    }
+
     function refreshConfigViews() {
         for (const root of getConfigRoots()) {
             renderSimplifySections(root);
@@ -2401,16 +2437,28 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         messagePacketEditor?.sync();
         localStickerController?.sync();
         syncWindowShakeToolbarEntry();
+        syncDebugLogConfig();
         const panel = document.getElementById(PANEL_ID);
         if (panel && !panel.hidden && !isConfigEnabled('floatingPanel.enabled')) {
             setVisible(panel, false);
         }
     }
 
+// ================================================================
+// 设置面板主构建（DOM 组装与渲染）
+// 负责把上面工厂函数产出的各功能分组渲染成完整面板 DOM。
+// ================================================================
     function createPanel(options = {}) {
         const settingsMode = options.settings === true;
         const rootId = settingsMode ? SETTINGS_ID : PANEL_ID;
         let panel = document.getElementById(rootId);
+        if (!panel && settingsMode && options.mount instanceof HTMLElement) {
+            // LiteLoader 会重复触发 onSettingWindowCreated（立即 + 600ms 重试），
+            // 且其 view 在点击导航项前未挂载进 document，仅靠 document 级查找
+            // 会漏掉已在 view 内创建的面板 → 叠出第二份设置面板。
+            // 此处同时在 mount 容器内查找并复用，确保同一容器只有一份面板。
+            panel = options.mount.querySelector(`#${rootId}`);
+        }
         if (panel) {
             renderSimplifySections(panel);
             updateConfigUi(panel);
@@ -2494,6 +2542,18 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
                 createSwitchItem(text('入口移动到左侧'), text('仅作用于独立入口'), 'localStickers.iconOnLeft', {
                     requires: 'localStickers.enabled',
                     child: true
+                }),
+                // 调试日志：开关 + 级别（实时生效，无需重启 QQ）
+                createSwitchItem(text('调试日志'), text('记录贴纸调试日志到文件'), 'localStickers.debugLogEnabled', {
+                    requires: 'localStickers.enabled',
+                    child: true
+                }),
+                createChoiceItem(text('日志级别'), text('info 记录全部动作；error 只记录错误'), 'localStickers.debugLogLevel', [
+                    { value: 'info', label: text('info') },
+                    { value: 'error', label: text('error') }
+                ], {
+                    requires: ['localStickers.enabled', 'localStickers.debugLogEnabled'],
+                    childLevel: 2
                 }),
                 createLocalStickerManagerItem()
             ]),
@@ -2998,6 +3058,10 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         return `${bytes} B`;
     }
 
+// ================================================================
+// 防撤回配置 UI（主进程状态回显 + 配置提交）
+// 渲染防撤回/保底下载相关的状态与配置项，并提交修改。
+// ================================================================
     function updateAntiRecallConfigUi(panel) {
         const rangeItem = panel.querySelector('.qqnt-toolbox-item[data-file-size-range-item="true"]');
         if (rangeItem) {
@@ -3483,11 +3547,20 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
             event.preventDefault();
             event.stopPropagation();
             if (switchButton.disabled) {
+                recordRendererDiagnostic('switch.blocked-disabled', {
+                    path: switchButton.dataset.configPath,
+                    checked: switchButton.dataset.checked
+                });
                 return;
             }
             const configPath = switchButton.dataset.configPath;
             const nextChecked = switchButton.dataset.checked !== 'true';
             const item = switchButton.closest('.qqnt-toolbox-item');
+            recordRendererDiagnostic('switch.clicked', {
+                path: configPath,
+                nextChecked,
+                inverted: item?.dataset.inverted === 'true'
+            });
             setConfigBoolean(configPath, item?.dataset.inverted === 'true' ? !nextChecked : nextChecked);
         });
         panel.addEventListener('change', event => {
@@ -3872,6 +3945,10 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         });
     }
 
+// ================================================================
+// 界面精简（界面简化功能）
+// 通过控制元素显隐、观察工具栏/侧栏变化，实现界面精简与配置保存。
+// ================================================================
     function setToolboxHidden(element, hidden) {
         if (!element?.style) {
             return;
@@ -4590,6 +4667,11 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         event.stopPropagation();
     }
 
+    // ================================================================
+    // 二维码扫描 / 媒体查看器 / 表情图片点击处理
+    // 二维码扫描入口注入与识别请求；聊天内媒体图片/视频/文件的点击
+    // 打开自定义媒体查看器；表情图片的放大查看与 AI 摘要。
+    // ================================================================
     function isImageViewerWindow() {
         return String(location.hash || '').toLowerCase().includes('#/image-viewer') ||
             Boolean(document.querySelector('.main-area.main-area--image, .main-area--image'));
@@ -5681,6 +5763,10 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         closeButton?.click?.();
     }
 
+// ================================================================
+// 撤回标记 / 消息徽标（撤回状态展示）
+// 在消息上显示"已撤回"徽标 / 描边等，标识防撤回捕获到的记录。
+// ================================================================
     function getRecallMark(record) {
         return record?.qqnt_toolbox_recall || null;
     }
@@ -6604,6 +6690,10 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         sendAvatarPoke(payload, avatar);
     }
 
+// ================================================================
+// 戳一戳交互（头像双击戳一戳）
+// 在聊天窗口拦截头像双击/长按，发送戳一戳并处理撤回等。
+// ================================================================
     function installPokeInteractions() {
         document.addEventListener('pointerdown', handleAvatarPointerDown, true);
         document.addEventListener('click', suppressAvatarClick, true);
@@ -6611,6 +6701,10 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         registerPokeAccountFromPage(true);
     }
 
+// ================================================================
+// 消息重复发送（消息重复功能）
+// 在消息上注入"+1/重复"入口，实现一键重复发送消息到当前会话。
+// ================================================================
     function getPeerFromRecord(record) {
         const aioData = getCurrentAioData() || {};
         const header = aioData.header || {};
@@ -7338,6 +7432,11 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         }
     }
 
+    // ================================================================
+    // 右键菜单注入（消息区右键菜单）
+    // 在原生右键菜单中注入工具盒功能项（戳一戳撤回、重复、二维码扫描、
+    // 消息转图片、消息拉取、添加贴纸等），并处理菜单点击。
+    // ================================================================
     function compactText(value) {
         const content = typeof value === 'string' || typeof value === 'number'
             ? value
@@ -7932,6 +8031,10 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         setTimeout(run, 140);
     }
 
+    // ================================================================
+    // 添加贴纸到本地（渲染端）
+    // 从聊天消息图片创建"添加到本地贴纸"对话框，支持框选多图批量导入。
+    // ================================================================
     function resolveImageLocalPath(element) {
         if (!(element instanceof Element)) {
             return '';
@@ -8288,6 +8391,11 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
         messageContextMenuActionsInstalled = true;
     }
 
+// ================================================================
+// 初始化与启动（配置加载 / 事件绑定 / 启动逻辑）
+// 加载配置与防撤回状态、订阅更新、初始化设置页/主面板，
+// 并在此处统一绑定全局事件监听。这是 renderer.js 的启动收尾段。
+// ================================================================
     function isPanelShortcut(event) {
         return isConfigEnabled('floatingPanel.enabled') &&
             matchesShortcut(event, getByPath(currentConfig, 'floatingPanel.shortcut'));
@@ -8396,6 +8504,12 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
 
     initializeToolboxSettings = initSettingWindow;
 
+    // ================================================================
+    // 全局事件绑定（启动收尾）
+    // 在此统一绑定文档级的事件监听，覆盖表情图片点击、媒体查看器、
+    // 转发意图、滚动保护、右键菜单、戳一戳、重复发送等各功能。
+    // ================================================================
+
     document.addEventListener('click', handleEmojiImageClick, true);
     document.addEventListener('click', handleSingleClickMedia, true);
     document.addEventListener('pointerdown', handleForwardOpenIntent, true);
@@ -8407,10 +8521,22 @@ body.qqnt-toolbox-remove-vip-color .aio .chat-header .panel-header__title .chat-
     document.addEventListener('keydown', event => {
         if (event.key === 'Escape' || activeShortcutCapture || !configReady ||
             !isPanelShortcut(event) || event.repeat) {
+            if (event.key === 'Escape' || event.code === 'ControlRight' || event.code === 'ControlLeft') {
+                recordRendererDiagnostic('hotkey.skipped', {
+                    key: event.key,
+                    code: event.code,
+                    escape: event.key === 'Escape',
+                    capturing: !!activeShortcutCapture,
+                    configReady,
+                    isShortcut: (() => { try { return isPanelShortcut(event); } catch (e) { return 'err:' + String(e?.message || e); } })(),
+                    repeat: event.repeat
+                });
+            }
             return;
         }
         event.preventDefault();
         event.stopPropagation();
+        recordRendererDiagnostic('hotkey.fired', { key: event.key, code: event.code });
         togglePanel();
     }, true);
     window.addEventListener('keydown', handleFloatingPanelEscape, true);

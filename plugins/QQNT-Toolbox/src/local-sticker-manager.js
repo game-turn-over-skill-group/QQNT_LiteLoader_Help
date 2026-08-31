@@ -473,6 +473,16 @@ export function createLocalStickerManager(options = {}) {
         viewerToggle.type = 'button';
         viewerToggle.setAttribute('role', 'switch');
         viewerToggle.setAttribute('aria-label', '输入框图片查看器');
+        // 开关：折叠消息记录 / 聊天记录图片右键"批量导出图片"（默认开启）
+        const msgBatchToggle = createElement('button', 'qlsm-toggle');
+        msgBatchToggle.type = 'button';
+        msgBatchToggle.setAttribute('role', 'switch');
+        msgBatchToggle.setAttribute('aria-label', '折叠消息图片批量选中');
+        // 开关：复制/拖拽导出前自动下载原图（聊天记录/折叠消息未打开过的图片可能只有缩略图；默认开启）
+        const ensureOriginalToggle = createElement('button', 'qlsm-toggle');
+        ensureOriginalToggle.type = 'button';
+        ensureOriginalToggle.setAttribute('role', 'switch');
+        ensureOriginalToggle.setAttribute('aria-label', '自动下载原图');
         const panelStatus = createElement('div', 'qlsm-status qlsm-panel-status');
         behaviorSection.append(
             createConfigRow('发送形式', '贴纸消息或普通图片', sendMode).row,
@@ -481,6 +491,8 @@ export function createLocalStickerManager(options = {}) {
             createConfigRow('始终显示重新加载', '即使图标已正常加载，右键菜单也显示"重新加载缩略图"（用于排查）', alwaysReloadControls).row,
             createConfigRow('索引贴纸表情', '输入表情包名称或备注时，弹出贴纸候选列表便于快速插入', suggestionToggle).row,
             createConfigRow('图片查看器', '双击输入框内图片时用全屏查看器（可左右切换/缩放旋转；关闭时用 QQ 自带播放器）', viewerToggle).row,
+            createConfigRow('折叠消息图片批量选中', '聊天记录/折叠消息图片右键"批量导出图片"，可批量选中后复制或拖拽导出原图', msgBatchToggle).row,
+            createConfigRow('自动下载原图（已停用）', 'QQ 不提供原图下载地址，自动补齐不可用。请手动双击查看（QQ 会自行缓存原图），再右键批量复制/导出', ensureOriginalToggle).row,
             panelStatus
         );
         panelForm.append(layoutSection, behaviorSection);
@@ -615,6 +627,17 @@ export function createLocalStickerManager(options = {}) {
             const viewerEnabled = config.viewerEnabled === true;
             viewerToggle.dataset.checked = String(viewerEnabled);
             viewerToggle.setAttribute('aria-checked', String(viewerEnabled));
+            const msgBatchEnabled = config.msgBatchSelectEnabled !== false;
+            msgBatchToggle.dataset.checked = String(msgBatchEnabled);
+            msgBatchToggle.setAttribute('aria-checked', String(msgBatchEnabled));
+            const ensureOriginalEnabled = config.ensureOriginalOnCopy !== false;
+            ensureOriginalToggle.dataset.checked = String(ensureOriginalEnabled);
+            ensureOriginalToggle.setAttribute('aria-checked', String(ensureOriginalEnabled));
+            // 自动下载原图已停用：开关置灰并禁用（原因见 local-sticker-panel.js ORIG_AUTO_DOWNLOAD_DISABLED 注释）
+            ensureOriginalToggle.disabled = true;
+            ensureOriginalToggle.setAttribute('aria-disabled', 'true');
+            ensureOriginalToggle.style.opacity = '.45';
+            ensureOriginalToggle.style.cursor = 'not-allowed';
             tokenInput.value = normalizeText(config.telegramBotToken);
             ffmpegInput.value = normalizeText(config.ffmpegPath);
             tgsInput.value = normalizeText(config.tgsToGifPath);
@@ -1594,6 +1617,12 @@ export function createLocalStickerManager(options = {}) {
         });
         viewerToggle.addEventListener('click', () => {
             savePanelSettings({ viewerEnabled: viewerToggle.dataset.checked !== 'true' });
+        });
+        msgBatchToggle.addEventListener('click', () => {
+            savePanelSettings({ msgBatchSelectEnabled: msgBatchToggle.dataset.checked !== 'true' });
+        });
+        ensureOriginalToggle.addEventListener('click', () => {
+            savePanelSettings({ ensureOriginalOnCopy: ensureOriginalToggle.dataset.checked !== 'true' });
         });
         panelForm.addEventListener('submit', event => event.preventDefault());
 

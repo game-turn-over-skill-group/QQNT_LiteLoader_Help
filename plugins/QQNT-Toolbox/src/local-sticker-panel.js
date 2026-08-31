@@ -1,1129 +1,106 @@
+// ================================================================
+// 本地贴纸功能模块加载清单（本文件是渲染端模块，由 renderer.js 引入；
+// 各子模块的用途说明见每个文件头部的注释）：
+//   ./local-sticker/config.js        - 贴纸面板配置常量与归一化
+//   ./local-sticker/bridge.js        - 桥接口获取（window.qqnt_toolbox，IPC 转发）
+//   ./local-sticker/dlog.js          - 调试日志（console + 内存缓冲 + 文件）
+//   ./local-sticker/path-utils.js    - 贴纸/缩略图路径、URL、协议判断工具
+//   ./local-sticker/image-cache.js   - 图片内存缓存 + 缩略图生成 + 预览 src 填充
+//   ./local-sticker/svg-icons.js     - SVG 图标工厂
+//   ./local-sticker/composer-utils.js - 编辑器交互工具（查找/粘贴/拖拽/schema注入等纯函数）
+//   ./local-sticker/image-source.js   - 图片源解析（DOM → 磁盘路径/远程 URL）
+//   ./local-sticker/tooltip.js        - 浮动诊断 Tooltip（body 级，不受容器裁剪）
+//   ./local-sticker/lightbox.js       - 全屏贴纸查看器（双击输入框贴纸，左右切换/缩放/旋转）
+//   ./chat-toolbar-entry.js          - 原生聊天工具栏入口（贴纸面板挂载点）
+//   ./control-label-match.js         - 工具栏控件标签匹配（由 composer-utils.js 间接使用）
+// ================================================================
 import {
     bindNativeChatToolbarAction,
     createNativeChatToolbarEntry,
     findNativeChatToolbar
 } from './chat-toolbar-entry.js';
-import { matchesControlLabelValue } from './control-label-match.js';
+import {
+    PANEL_ID,
+    STYLE_ID,
+    ENTRY_CLASS,
+    LEFT_ENTRY_TARGET_SELECTORS,
+    RIGHT_ENTRY_TARGET_SELECTORS,
+    normalizeLocalStickerPanelConfig
+} from './local-sticker/config.js';
+import { getBridge } from './local-sticker/bridge.js';
+import { dlog } from './local-sticker/dlog.js';
+import {
+    localStickerFileUrl,
+    isVideoStickerPath,
+    isDirectSendGesture,
+    getThumbnailDiskPath,
+    getThumbnailUrl,
+    normalizeThumbToOri,
+    resolveStickerPathFromImg,
+    cacheStickerDataUrl,
+    getStickerPathByDataUrl
+} from './local-sticker/path-utils.js';
+import {
+    normalizeImageSrcFromAnyUrl,
+    extractImageSourceFromElement,
+    normalizeToOriginal
+} from './local-sticker/image-source.js';
+import {
+    showFloatTooltip,
+    hideFloatTooltip,
+    installTooltipDelegation
+} from './local-sticker/tooltip.js';
+import { createStickerLightbox } from './local-sticker/lightbox.js';
+import {
+    requestBlobPreload,
+    getCachedBlobUrl,
+    getPreloadQueueLength,
+    getOriginalPreviewUrl,
+    invalidateBlobCache,
+    clearBlobCaches,
+    generateAndSaveThumbnail,
+    initPreviewSrc
+} from './local-sticker/image-cache.js';
+import {
+    createIconButton,
+    applyLocalStickerEntryGlyph
+} from './local-sticker/svg-icons.js';
+// 编辑器交互工具（编辑器查找 / 粘贴 / 拖拽 / schema 注入 / DOM 兜底 / 预览构建等纯函数）
+// 已独立到 local-sticker/composer-utils.js，本文件从这里引入
+import {
+    createElement,
+    createStickerPreview,
+    findNativeEmojiToolbarEntry,
+    findProseMirrorEditor,
+    findMessageComposer,
+    pasteFileToComposer,
+    dropFileOnComposer,
+    tryInsertViaEditorSchemas,
+    tryInsertDomImageFallback,
+    guessImageMime,
+    countComposerMedia,
+    findNativeSendButton,
+    findNativeEmojiPanel,
+    isNativeDefaultEmojiPanel,
+    packIdentity,
+    consumeEvent
+} from './local-sticker/composer-utils.js';
 
-// ============ Blob URL 缓存系统 ============
-// 缓存通过 IPC 读取文件后生成的 Blob URL，避免重复 IPC 调用
-const _blobUrlCache = new Map(); // filePath -> { url, size, mime }
-const _preloadQueue = []; // 待预加载的文件路径队列
-let _preloadActive = false;
-const PRELOAD_CONCURRENCY = 32;
+// 向后兼容导出（local-sticker-manager.js 等仍从本文件引用）
+export { localStickerFileUrl, normalizeLocalStickerPanelConfig };
+// 向后兼容导出：findProseMirrorEditor 现实现于 composer-utils.js，这里再导出给 renderer.js 使用
+export { findProseMirrorEditor };
 
-// 自适应缓存容量：
-// 真正决定能缓存多少张的是「内存预算 ÷ 每张实际字节数」，而不是拍脑袋的"每GB多少张"。
-// 依据：navigator.deviceMemory（Chromium 近似物理内存，单位 GB）
-//   内存预算 = 物理内存 GB × 600MB（阈值，超了才清理，缩略图小所以可以给得宽松些）
-//   每张平均字节 = 最近写入的 N 张的平均 size（动态跟踪实际图大小）
-//   缓存张数上限 = max( 内存预算 / 平均单张字节, 最低兜底 )
-function resolveMemoryBudget() {
-    try {
-        let memGB = 4; // 兜底假设
-        if (navigator && typeof navigator.deviceMemory === 'number' && navigator.deviceMemory > 0) {
-            memGB = navigator.deviceMemory;
-        }
-        return Math.round(memGB * 600 * 1024 * 1024);
-    } catch { return 2 * 1024 * 1024 * 1024; }
-}
-const BLOB_CACHE_BYTE_BUDGET = resolveMemoryBudget();
+// 模块级基础设施（桥接口 / 调试日志 / 配置 / 图片缓存 / 图标 / 编辑器交互工具）
+// 已独立到 local-sticker/ 子目录，详见顶部「功能模块加载清单」。
+// 以下是仍留在本文件的贴纸插入状态机 / 复制导出 / 面板控制器实现（后续可继续拆分）：
+//   贴纸插入结果追踪（最近插入、DOM 打标、data URL 缓存）、
+//   insertLocalStickerIntoComposer / insertLocalVideoIntoComposer、
+//   以及 createLocalStickerController 面板控制器。
 
-// 跟踪最近写入缓存的实际字节，用于估算"平均单张大小"来反推可缓存张数
-let _cacheSizeSamples = []; // { size }
-const SAMPLE_LIMIT = 64;
-
-function recordCacheSizeSample(size) {
-    if (!(size > 0)) return;
-    _cacheSizeSamples.push(size);
-    if (_cacheSizeSamples.length > SAMPLE_LIMIT) {
-        _cacheSizeSamples.shift();
-    }
-}
-
-function getAvgCacheEntrySize() {
-    if (!_cacheSizeSamples.length) return 0;
-    const sum = _cacheSizeSamples.reduce((a, b) => a + b, 0);
-    return Math.max(1, Math.round(sum / _cacheSizeSamples.length));
-}
-
-// 由字节预算反推的"最多可缓存张数"（随平均单张大小动态变化，实现真正的自适应）
-let BLOB_CACHE_MAX = 4000; // 初始值，随采样动态更新
-function resolveBlobCacheMax() {
-    const avg = getAvgCacheEntrySize();
-    if (!avg) return 4000; // 尚未采样到实际大小前给一个充裕初始值
-    const byBytes = Math.floor(BLOB_CACHE_BYTE_BUDGET / avg);
-    // 下限 600 张、上限 50000 张，避免极端值
-    return Math.max(600, Math.min(50000, byBytes));
-}
-// 每次采样后动态更新上限（让缓存容量真正跟随实际图大小自适应）
-function refreshBlobCacheMax() {
-    const next = resolveBlobCacheMax();
-    if (next !== BLOB_CACHE_MAX) {
-        BLOB_CACHE_MAX = next;
-    }
-}
-
-// 达到缓存上限时自动清理最旧的一批（释放内存，相当于"峰值自动清理"）
-function trimBlobCacheIfNeeded() {
-    if (_blobUrlCache.size <= BLOB_CACHE_MAX) return;
-    // 一次清理掉超出部分 + 额外 10%，批量释放避免频繁触发
-    const over = _blobUrlCache.size - BLOB_CACHE_MAX;
-    const removeCount = Math.max(1, Math.min(over + Math.round(BLOB_CACHE_MAX * 0.1), 600));
-    for (let i = 0; i < removeCount && _blobUrlCache.size > 0; i++) {
-        const oldestKey = _blobUrlCache.keys().next().value;
-        const old = _blobUrlCache.get(oldestKey);
-        if (old?.url) { try { URL.revokeObjectURL(old.url); } catch {} }
-        _blobUrlCache.delete(oldestKey);
-    }
-}
-
-// 字节预算保护：累计 blob 大小超预算时，清理最旧部分直到降到 80% 预算
-function trimBlobCacheByBytes() {
-    let total = 0;
-    for (const val of _blobUrlCache.values()) {
-        total += val?.size || 0;
-    }
-    if (total <= BLOB_CACHE_BYTE_BUDGET) return;
-    const target = Math.round(BLOB_CACHE_BYTE_BUDGET * 0.8);
-    while (_blobUrlCache.size > 0) {
-        const oldestKey = _blobUrlCache.keys().next().value;
-        const old = _blobUrlCache.get(oldestKey);
-        total -= old?.size || 0;
-        if (old?.url) { try { URL.revokeObjectURL(old.url); } catch {} }
-        _blobUrlCache.delete(oldestKey);
-        if (total <= target) break;
-    }
-}
-
-async function _preloadNextBatch() {
-    if (_preloadActive) return;
-    _preloadActive = true;
-    const batch = [];
-    for (let i = 0; i < PRELOAD_CONCURRENCY && _preloadQueue.length; i++) {
-        batch.push(_preloadQueue.shift());
-    }
-    if (!batch.length) {
-        _preloadActive = false;
-        return;
-    }
-    const bridge = getBridge();
-    if (typeof bridge?.readLocalStickerBlob !== 'function') {
-        _preloadActive = false;
-        return;
-    }
-    const tasks = batch.map(async (filePath) => {
-        if (_blobUrlCache.has(filePath)) return;
-        const bridge = getBridge();
-        try {
-            // 优先级：内存已在上面判断 → 磁盘缩略图（小、快） → 原图（兜底保证能显示）
-            // 先试缩略图：磁盘有 _thumbnails/xxx.thumb.jpg 就直接用它，绕开 local:/// 协议
-            let raw = null;
-            let wasThumbnail = false;
-            if (typeof bridge?.readLocalStickerThumbnail === 'function') {
-                try {
-                    raw = await bridge.readLocalStickerThumbnail(filePath);
-                    wasThumbnail = !!(raw?.ok && raw.size > 0);
-                } catch { raw = null; }
-            }
-            if (!(raw?.ok && raw.size > 0) && typeof bridge?.readLocalStickerBlob === 'function') {
-                raw = await bridge.readLocalStickerBlob(filePath);
-            }
-            if (raw?.ok && raw.size > 0) {
-                const mime = raw.mime || 'image/jpeg';
-                let blob = null;
-                if (raw.base64) {
-                    const binary = atob(raw.base64);
-                    const bytes = new Uint8Array(binary.length);
-                    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-                    blob = new Blob([bytes], { type: mime });
-                } else if (raw.data instanceof Uint8Array) {
-                    blob = new Blob([raw.data], { type: mime });
-                } else if (raw.data instanceof ArrayBuffer) {
-                    blob = new Blob([raw.data], { type: mime });
-                }
-                if (blob && blob.size > 0) {
-                    const url = URL.createObjectURL(blob);
-                    _blobUrlCache.set(filePath, { url, size: blob.size, mime });
-                    // 采样实际字节 + 动态刷新容量上限（自适应）
-                    recordCacheSizeSample(blob.size);
-                    refreshBlobCacheMax();
-                    // 达到缓存峰值自动清理最旧的一批 + 字节预算保护
-                    trimBlobCacheIfNeeded();
-                    trimBlobCacheByBytes();
-                    // 读取的是原图（磁盘无缩略图）→ 后台顺带生成磁盘缩略图，
-                    // 让整组图（含未滚动到的）都有缩略图缓存，下次打开直接命中磁盘
-                    if (!wasThumbnail && mime !== 'video/webm' && url) {
-                        ensureThumbnailFromBlob(filePath, url);
-                    }
-                }
-            }
-        } catch { /* ignore */ }
-    });
-    await Promise.allSettled(tasks);
-    _preloadActive = false;
-    if (_preloadQueue.length) {
-        // 缩短批次间隔，配合更高并发更快消化队列（缩略图 IPC 轻量，无压力）
-        setTimeout(() => _preloadNextBatch(), 30);
-    }
-}
-
-function requestBlobPreload(filePath, priority = 0) {
-    if (!filePath || _blobUrlCache.has(filePath)) return;
-    const index = _preloadQueue.indexOf(filePath);
-    if (index >= 0) {
-        // 已在队列：若本次要求高优先级（视口内的贴纸），则移到队首插队
-        if (priority > 0 && index > 0) {
-            _preloadQueue.splice(index, 1);
-            _preloadQueue.unshift(filePath);
-        }
-        return;
-    }
-    if (priority > 0) {
-        _preloadQueue.unshift(filePath); // 高优先级：视口可见区域优先加载
-    } else {
-        _preloadQueue.push(filePath);
-    }
-    if (!_preloadActive) {
-        setTimeout(() => _preloadNextBatch(), 30);
-    }
-}
-
-function getCachedBlobUrl(filePath) {
-    return _blobUrlCache.get(filePath)?.url || null;
-}
-
-// ============ 原图预览缓存（hover 放大预览用） ============
-// 与缩略图缓存（_blobUrlCache）分离：这里存的是原图 blob URL，用于鼠标悬停时显示原图（GIF 会动）
-const _previewBlobCache = new Map(); // filePath -> blobUrl
-const PREVIEW_BLOB_MAX = 200;
-
-async function getOriginalPreviewUrl(filePath) {
-    if (!filePath) return null;
-    if (_previewBlobCache.has(filePath)) return _previewBlobCache.get(filePath);
-    const bridge = getBridge();
-    if (typeof bridge?.readLocalStickerBlob !== 'function') return null;
-    try {
-        const raw = await bridge.readLocalStickerBlob(filePath);
-        if (!(raw?.ok && raw.size > 0)) return null;
-        const mime = raw.mime || 'image/png';
-        let blob = null;
-        if (raw.base64) {
-            const binary = atob(raw.base64);
-            const bytes = new Uint8Array(binary.length);
-            for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-            blob = new Blob([bytes], { type: mime });
-        } else if (raw.data instanceof Uint8Array) {
-            blob = new Blob([raw.data], { type: mime });
-        } else if (raw.data instanceof ArrayBuffer) {
-            blob = new Blob([raw.data], { type: mime });
-        }
-        if (blob && blob.size > 0) {
-            const url = URL.createObjectURL(blob);
-            _previewBlobCache.set(filePath, url);
-            // LRU 限制数量，释放旧 URL 防内存泄漏
-            if (_previewBlobCache.size > PREVIEW_BLOB_MAX) {
-                const oldestKey = _previewBlobCache.keys().next().value;
-                const old = _previewBlobCache.get(oldestKey);
-                if (old) { try { URL.revokeObjectURL(old); } catch {} }
-                _previewBlobCache.delete(oldestKey);
-            }
-            return url;
-        }
-    } catch { /* ignore */ }
-    return null;
-}
-
-// ============ END 原图预览缓存 ============
-
-const PANEL_ID = 'qqnt-toolbox-local-sticker-panel';
-const STYLE_ID = 'qqnt-toolbox-local-sticker-style';
-const ENTRY_CLASS = 'qqnt-toolbox-local-sticker-entry';
-const NATIVE_EMOJI_LABEL = '\u8868\u60c5';
-const ENTRY_MODES = new Set(['contextmenu', 'replace', 'separate']);
-const DIRECT_SEND_MODES = new Set(['alt', 'click']);
-const LEFT_ENTRY_TARGET_SELECTORS = [
-    '.chat-func-bar > .func-bar-native.func-bar-shortcuts:first-child',
-    '.chat-func-bar > .chat-func-bar__left .func-bar-native',
-    '.chat-func-bar > .chat-func-bar__left'
-];
-const RIGHT_ENTRY_TARGET_SELECTORS = [
-    '.chat-func-bar > .func-bar-native.func-bar-shortcuts:last-child',
-    '#func-bar-shortcuts-right',
-    '.chat-func-bar > .chat-func-bar__right .func-bar-native',
-    '.chat-func-bar > .chat-func-bar__right'
-];
-const DEFAULT_CONFIG = Object.freeze({
-    enabled: false,
-    path: '',
-    entryMode: 'contextmenu',
-    iconOnLeft: false,
-    stickersPerRow: 6,
-    panelWidth: 350,
-    panelHeight: 420,
-    sendAsImage: false,
-    directSendMode: 'alt',
-    recentEnabled: true,
-    recentRows: 2,
-    alwaysShowReloadOption: false
-});
-
-// 模块级桥接口兜底：
-// 1) insertLocalStickerIntoComposer / tryInsertDomImageFallback 等模块级函数会直接调用 getBridge()
-// 2) createLocalStickerController 内部也有同名 const（现在改为 bridgeGetter，优先 options.getBridge）
-// 所以这里先用 preload 暴露的全局桥，保证任何调用位置都能拿到桥对象。
-const getBridge = () => {
-    if (typeof window !== 'undefined' && window.qqnt_toolbox) return window.qqnt_toolbox;
-    if (typeof globalThis !== 'undefined' && globalThis.qqnt_toolbox) return globalThis.qqnt_toolbox;
-    return null;
-};
-
-// ============ 调试日志工具（同时写 console 和文件） ============
-// 简化版：始终可用，不依赖 bridge 可用性
-let _debugLogBuffer = [];
-let _debugLogTimer = 0;
-let _debugLogSentCount = 0;
-let _debugLogEnabled = true;
-// 默认日志文件只写入 [error]；排查需要时把它改成 true，[info]（成功/动作）也一起落盘
-let _debugFileLogInfo = false;
-const _warnedKeys = new Set();
-// 全局诊断对象 - 任何代码可通过 window.__qqntToolboxDiagnostic 读取
-if (typeof window !== 'undefined') {
-    window.__qqntToolboxDiagnostic = window.__qqntToolboxDiagnostic || {
-        logs: [],
-        lastError: null,
-        insertCount: 0,
-        insertLastTime: 0,
-        bridgeAvailable: false,
-        lastBridgeCheck: 0
-    };
-}
-
-function dlog(level, ...args) {
-    try {
-        // "未找到右键菜单容器" 是已知良性提示 → 归入 info（不进文件），且只提示一次
-        if (args.length > 0) {
-            const key = String(args[0]);
-            if (key.includes('未找到右键菜单容器')) {
-                level = 'info';
-                if (_warnedKeys.has('未找到右键菜单容器')) return;
-                _warnedKeys.add('未找到右键菜单容器');
-            }
-        }
-        const prefix = '[QQNT-Toolbox]';
-        const msg = args.map(a => {
-            if (typeof a === 'object' && a !== null) {
-                try {
-                    const str = JSON.stringify(a, null, 0);
-                    // 截断 data URL / base64 等超长字符串
-                    if (str.length > 500) return str.slice(0, 500) + '...(truncated)';
-                    return str;
-                } catch { return String(a); }
-            }
-            let s = String(a);
-            if (s.length > 300) s = s.slice(0, 300) + '...(truncated)';
-            return s;
-        }).join(' ');
-        // info/warn/error 进入内存缓冲（诊断面板可见）；文件落盘由 _debugFileLogInfo 控制
-        if (level === 'info' || level === 'warn' || level === 'error') {
-            _debugLogBuffer.push(`${new Date().toISOString()} [${level.toUpperCase()}] ${prefix} ${msg}`);
-            if (_debugLogBuffer.length > 2000) _debugLogBuffer.splice(0, _debugLogBuffer.length - 2000);
-            if (typeof window !== 'undefined' && window.__qqntToolboxDiagnostic) {
-                window.__qqntToolboxDiagnostic.logs = _debugLogBuffer.slice(-500);
-            }
-            if (!_debugLogTimer) {
-                _debugLogTimer = setTimeout(() => {
-                    _debugLogTimer = 0;
-                    // 只发送"自上次以来新增"的行，避免旧日志被反复重发（旧逻辑 slice(-50)
-                    // 会把历史整包重发到文件，导致日志翻倍/重放）
-                    if (_debugLogSentCount > _debugLogBuffer.length) _debugLogSentCount = 0;
-                    const newLines = _debugLogBuffer.slice(_debugLogSentCount);
-                    _debugLogSentCount = _debugLogBuffer.length;
-                    if (!newLines.length) return;
-                    // 默认只把 [ERROR] 写进文件；_debugFileLogInfo=true 时 info/error 全写
-                    const sendLines = _debugFileLogInfo ? newLines : newLines.filter(l => l.includes('[ERROR]'));
-                    if (!sendLines.length) return;
-                    const bridge = getBridge();
-                    if (typeof bridge?.appendDebugLog === 'function') {
-                        try { bridge.appendDebugLog(sendLines); } catch { /* ignore */ }
-                    }
-                }, 500);
-            }
-        }
-        console[level]?.(prefix, ...args);
-    } catch { /* dlog 自身不能抛异常 */ }
-}
-
-function createElement(tag, className = '', text = '') {
-    const element = document.createElement(tag);
-    if (className) {
-        element.className = className;
-    }
-    if (text) {
-        element.textContent = text;
-    }
-    return element;
-}
-
-function clampInteger(value, minimum, maximum, fallback) {
-    const number = Math.trunc(Number(value));
-    return Number.isFinite(number)
-        ? Math.min(maximum, Math.max(minimum, number))
-        : fallback;
-}
-
-export function normalizeLocalStickerPanelConfig(value) {
-    const source = value && typeof value === 'object' ? value : {};
-    return {
-        enabled: source.enabled === true,
-        path: String(source.path || '').trim(),
-        entryMode: ENTRY_MODES.has(source.entryMode) ? source.entryMode : DEFAULT_CONFIG.entryMode,
-        iconOnLeft: source.iconOnLeft === true,
-        stickersPerRow: clampInteger(source.stickersPerRow, 3, 10, DEFAULT_CONFIG.stickersPerRow),
-        panelWidth: clampInteger(source.panelWidth, 280, 520, DEFAULT_CONFIG.panelWidth),
-        panelHeight: clampInteger(source.panelHeight, 260, 640, DEFAULT_CONFIG.panelHeight),
-        sendAsImage: source.sendAsImage === true,
-        directSendMode: DIRECT_SEND_MODES.has(source.directSendMode)
-            ? source.directSendMode
-            : DEFAULT_CONFIG.directSendMode,
-        recentEnabled: source.recentEnabled !== false,
-        recentRows: clampInteger(source.recentRows, 1, 6, DEFAULT_CONFIG.recentRows),
-        alwaysShowReloadOption: source.alwaysShowReloadOption === true,
-        suggestionEnabled: source.suggestionEnabled !== false,
-        viewerEnabled: source.viewerEnabled === true
-    };
-}
-
-function isDirectSendGesture(config, event) {
-    return config.directSendMode === 'click' ? !event.altKey : event.altKey;
-}
-
-export function localStickerFileUrl(filePath) {
-    const normalized = String(filePath || '').replace(/\\/g, '/');
-    const encoded = encodeURIComponent(normalized);
-    return 'local:///' + encoded;
-}
-
-function isVideoStickerPath(filePath) {
-    return /\.webm$/i.test(String(filePath || ''));
-}
-
-const _thumbnailGenerateSet = new Set(); // 防止同一文件重复生成缩略图
-
-function getThumbnailDiskPath(filePath) {
-    if (!filePath) return '';
-    const normalized = String(filePath).replace(/\\/g, '/');
-    const lastSlash = normalized.lastIndexOf('/');
-    const dir = lastSlash >= 0 ? normalized.slice(0, lastSlash) : '';
-    const fileName = lastSlash >= 0 ? normalized.slice(lastSlash + 1) : normalized;
-    const dotIdx = fileName.lastIndexOf('.');
-    const baseName = dotIdx >= 0 ? fileName.slice(0, dotIdx) : fileName;
-    const thumbDir = dir ? dir + '/_thumbnails' : '_thumbnails';
-    return thumbDir + '/' + baseName + '.thumb.jpg';
-}
-
-function getThumbnailUrl(filePath) {
-    const thumbPath = getThumbnailDiskPath(filePath);
-    return localStickerFileUrl(thumbPath);
-}
-
-// 生成缩略图并保存到磁盘缓存。
-// 采用「等比缩放、不裁切」方式：保持原图宽高比缩放至最长边 256px，白底填充，
-// 避免之前"强行裁成正方形 + 白边描边"导致的图片变形/丑陋问题。
-function generateAndSaveThumbnail(imgElement, originalPath) {
-    if (!(imgElement instanceof HTMLImageElement) || !originalPath) return;
-    if (_thumbnailGenerateSet.has(originalPath)) return;
-    _thumbnailGenerateSet.add(originalPath);
-    try {
-        const naturalW = imgElement.naturalWidth || imgElement.width;
-        const naturalH = imgElement.naturalHeight || imgElement.height;
-        if (naturalW <= 0 || naturalH <= 0) { _thumbnailGenerateSet.delete(originalPath); return; }
-        const MAX_SIZE = 256;
-        const scale = Math.min(1, MAX_SIZE / Math.max(naturalW, naturalH));
-        const w = Math.round(naturalW * scale);
-        const h = Math.round(naturalH * scale);
-        const canvas = document.createElement('canvas');
-        canvas.width = w;
-        canvas.height = h;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) { _thumbnailGenerateSet.delete(originalPath); return; }
-        // 白底（JPG 无透明通道），等比绘制整个图片，不裁切
-        ctx.fillStyle = '#ffffff';
-        ctx.fillRect(0, 0, w, h);
-        ctx.drawImage(imgElement, 0, 0, w, h);
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
-        const base64 = dataUrl.split(',')[1];
-        const bridge = getBridge();
-        if (typeof bridge?.saveLocalStickerThumbnail === 'function') {
-            bridge.saveLocalStickerThumbnail(originalPath, base64).catch(() => {});
-        }
-        const blob = canvasToBlob(canvas);
-        if (blob) {
-            const url = URL.createObjectURL(blob);
-            _blobUrlCache.set(originalPath, { url, size: blob.size, mime: 'image/jpeg' });
-            recordCacheSizeSample(blob.size);
-            refreshBlobCacheMax();
-            trimBlobCacheIfNeeded();
-            trimBlobCacheByBytes();
-        }
-    } catch { _thumbnailGenerateSet.delete(originalPath); }
-    setTimeout(() => _thumbnailGenerateSet.delete(originalPath), 30000);
-}
-
-// 用已有的 blob URL（原图）在后台生成磁盘缩略图：
-// 覆盖"整组预加载时顺带补缩略图"，让没滚动到的图也有磁盘缓存
-function ensureThumbnailFromBlob(filePath, blobUrl) {
-    try {
-        if (!filePath || !blobUrl) return;
-        if (_thumbnailGenerateSet.has(filePath)) return;
-        const imgEl = new Image();
-        imgEl.decoding = 'async';
-        imgEl.onload = () => {
-            try {
-                generateAndSaveThumbnail(imgEl, filePath);
-            } catch { /* ignore */ }
-        };
-        imgEl.onerror = () => { /* ignore */ };
-        imgEl.src = blobUrl;
-    } catch { /* ignore */ }
-}
-
-function canvasToBlob(canvas) {
-    try {
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
-        const base64 = dataUrl.split(',')[1] || '';
-        const binary = atob(base64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-        return new Blob([bytes], { type: 'image/jpeg' });
-    } catch { return null; }
-}
-
-// 异步初始化贴纸预览 src（绕开不可靠的 local:/// 协议）：
-// 请求预加载（IPC 优先读缩略图）→ 轮询等待内存缓存命中 → 命中用 blob URL；
-// 超时仍未命中 → 降级用原图协议 URL 兜底（能显示最好，不能则交给 error 监听标记失败）
-//
-// 并发安全：每个 media 挂 _previewToken 令牌；每次重新初始化（如右击重载）令牌+1，
-// 旧 initPreviewSrc 的轮询检测到令牌不匹配就立即退出，避免新旧轮询互相覆盖 src（修复"重载后空气图标"）。
-function initPreviewSrc(media, filePath, originalUrl, thumbUrl) {
-    const token = ((media._previewToken || 0) + 1);
-    media._previewToken = token;
-    const isCurrent = () => media._previewToken === token;
-    let waited = 0;
-    const tick = () => {
-        setTimeout(() => {
-            try {
-                if (media.dataset.loadFailed === 'permanent') return;
-                if (!document.contains(media)) return; // 已被移除
-                if (!isCurrent()) return; // 已被新的 initPreviewSrc 取代，退出
-                const cached = getCachedBlobUrl(filePath);
-                if (cached) {
-                    media.dataset.srcType = 'blob';
-                    if (media.src !== cached) media.src = cached;
-                    return;
-                }
-                waited += 120;
-                if (waited > 5000) {
-                    media.dataset.srcType = 'original';
-                    if (media.src !== originalUrl) media.src = originalUrl;
-                    return;
-                }
-                tick();
-            } catch {
-                try {
-                    if (!isCurrent()) return;
-                    media.dataset.srcType = 'original';
-                    media.src = originalUrl;
-                } catch { /* ignore */ }
-            }
-        }, 120);
-    };
-    try {
-        requestBlobPreload(filePath);
-        tick();
-    } catch {
-        try {
-            if (!isCurrent()) return;
-            media.dataset.srcType = 'original';
-            media.src = originalUrl;
-        } catch { /* ignore */ }
-    }
-}
-
-function createStickerPreview(filePath) {
-    const media = document.createElement(isVideoStickerPath(filePath) ? 'video' : 'img');
-    media.dataset.stickerPath = filePath;
-    media.draggable = false;
-    media.dataset.retryCount = '0';
-    media.dataset.loadFailed = '';
-    media.dataset.srcType = 'loading';
-    const thumbUrl = getThumbnailUrl(filePath);
-    const originalUrl = localStickerFileUrl(filePath);
-    // 加载策略（修复版）:
-    // 1. 优先使用内存 Blob 缓存（瞬时命中）
-    // 2. 若无 Blob 缓存，先尝试磁盘缩略图（小图、加载快）
-    // 3. 缩略图失败则直接用 HTTP 原图（保证能显示）
-    // 4. 所有方案都失败才标记错误
-    const cachedBlob = getCachedBlobUrl(filePath);
-    if (cachedBlob) {
-        media.src = cachedBlob;
-        media.dataset.srcType = 'blob';
-    } else {
-        // 不设置空 src（会被解析成 app://./ 触发加载失败），保持 loading 态等待异步填充
-        media.dataset.srcType = 'loading';
-        // 异步初始化：先走 IPC 读缩略图（最可靠），成功→blob；失败→原图协议兜底；都没有→标记失败
-        initPreviewSrc(media, filePath, originalUrl, thumbUrl);
-    }
-    media.dataset.thumbUrl = thumbUrl;
-    media.dataset.originalUrl = originalUrl;
-    if (media instanceof HTMLVideoElement) {
-        media.muted = true;
-        media.defaultMuted = true;
-        media.loop = true;
-        media.autoplay = true;
-        media.playsInline = true;
-        media.preload = 'auto';
-    } else {
-        media.alt = '';
-        media.decoding = 'async';
-        media.loading = 'eager';
-        media.referrerPolicy = 'no-referrer';
-    }
-    function markFailed(lastSrc) {
-        const currentSrc = (media instanceof HTMLImageElement ? media.currentSrc || media.src : media.src) || lastSrc || originalUrl;
-        media.dataset.loadFailed = 'true';
-        media.dataset.failTitle = '';
-        function applyParentIfReady() {
-            if (media.parentElement instanceof HTMLElement) {
-                try {
-                    const parent = media.parentElement;
-                    parent.setAttribute('data-error', 'true');
-                    if (!parent.getAttribute('data-diagnostic')) {
-                        parent.setAttribute('data-diagnostic', '图片加载失败，请右击重试');
-                    }
-                    if (parent.hasAttribute('title')) {
-                        parent.removeAttribute('title');
-                    }
-                } catch { /* ignore */ }
-                return true;
-            }
-            return false;
-        }
-        if (!applyParentIfReady()) {
-            setTimeout(applyParentIfReady, 0);
-            setTimeout(applyParentIfReady, 50);
-            setTimeout(applyParentIfReady, 200);
-        }
-    }
-    media.addEventListener('load', () => {
-        // 加载成功，清除错误状态
-        if (media.parentElement instanceof HTMLElement) {
-            media.parentElement.removeAttribute('data-error');
-            media.parentElement.removeAttribute('data-diagnostic');
-            const normalHint = media.parentElement.dataset.normalHint;
-            if (normalHint && !media.parentElement.hasAttribute('title')) {
-                media.parentElement.setAttribute('title', normalHint);
-            }
-        }
-        media.removeAttribute('data-load-failed');
-        // 任何非缩略图来源加载成功（blob/原图），都自动补生成缩略图到磁盘缓存
-        // （缩略图自身加载成功 = 磁盘已有缓存，无需重复生成）
-        if (media.dataset.srcType !== 'thumbnail' && !(media instanceof HTMLVideoElement)) {
-            generateAndSaveThumbnail(media, filePath);
-        }
-    });
-    media.addEventListener('error', async () => {
-        if (media.dataset.loadFailed === 'permanent') return;
-        const srcType = media.dataset.srcType;
-        const retryCount = parseInt(media.dataset.retryCount || '0', 10);
-        // 防止无限循环
-        if (retryCount > 5) {
-            media.dataset.loadFailed = 'permanent';
-            markFailed(media.src);
-            return;
-        }
-        media.dataset.retryCount = String(retryCount + 1);
-        // 降级链：thumbnail → blob → original → fail
-        if (srcType === 'thumbnail') {
-            // 缩略图失败 → 等待 Blob 预加载完成
-            requestBlobPreload(filePath);
-            const cached = getCachedBlobUrl(filePath);
-            if (cached && cached !== media.src) {
-                media.dataset.srcType = 'blob';
-                media.src = cached;
-                return;
-            }
-            let waited = 0;
-            while (waited < 2000) {
-                await new Promise(r => setTimeout(r, 100));
-                waited += 100;
-                const nowCached = getCachedBlobUrl(filePath);
-                if (nowCached && nowCached !== media.src) {
-                    media.dataset.srcType = 'blob';
-                    media.src = nowCached;
-                    return;
-                }
-            }
-            // Blob 也没有，降级到 HTTP 原图
-            media.dataset.srcType = 'original';
-            if (media.src !== originalUrl) {
-                media.src = originalUrl;
-            }
-            return;
-        }
-        if (srcType === 'blob') {
-            // Blob URL 也失败（罕见），降级到 HTTP 原图
-            media.dataset.srcType = 'original';
-            if (media.src !== originalUrl) {
-                media.src = originalUrl;
-            }
-            return;
-        }
-        if (srcType === 'original') {
-            // 原图也失败了
-            markFailed(media.src);
-            return;
-        }
-        // loading 状态直接用原图
-        media.dataset.srcType = 'original';
-        media.src = originalUrl;
-    });
-    return media;
-}
-
-function getControlLabelValues(element) {
-    return [
-        element?.getAttribute?.('aria-label'),
-        element?.getAttribute?.('data-title'),
-        element?.getAttribute?.('title'),
-        element?.getAttribute?.('data-text')
-    ].filter(Boolean);
-}
-
-function getDirectToolbarChild(toolbar, element) {
-    let current = element;
-    while (current && current.parentElement !== toolbar) {
-        current = current.parentElement;
-    }
-    return current?.parentElement === toolbar ? current : null;
-}
-
-export function findNativeEmojiToolbarEntry(toolbar = findNativeChatToolbar()) {
-    if (!toolbar) {
-        return null;
-    }
-    const labeled = Array.from(toolbar.querySelectorAll(
-        '[aria-label], [data-title], [title], [data-text]'
-    ));
-    for (const element of labeled) {
-        if (element.closest?.(`.${ENTRY_CLASS}`)) {
-            continue;
-        }
-        if (getControlLabelValues(element).some(value =>
-            matchesControlLabelValue(value, NATIVE_EMOJI_LABEL))) {
-            return getDirectToolbarChild(toolbar, element);
-        }
-    }
-    for (const child of Array.from(toolbar.children)) {
-        if (child.classList.contains(ENTRY_CLASS)) {
-            continue;
-        }
-        const iconValues = Array.from(child.querySelectorAll('[data-icon], [icon]')).flatMap(element => [
-            element.getAttribute('data-icon'),
-            element.getAttribute('icon')
-        ]).filter(Boolean);
-        if (iconValues.some(value => /^(?:expression|expression_add|emoji)$/i.test(value))) {
-            return child;
-        }
-        const tooltipText = Array.from(child.querySelectorAll(
-            '.q-tooltips__content, .q-tooltips-v2, [class*="tooltip"]'
-        )).map(element => element.textContent?.trim()).find(value =>
-            matchesControlLabelValue(value, NATIVE_EMOJI_LABEL)
-        );
-        if (tooltipText) {
-            return child;
-        }
-    }
-    return null;
-}
-
-function applyLocalStickerEntryGlyph(svg) {
-    const namespace = 'http://www.w3.org/2000/svg';
-    svg.replaceChildren();
-    svg.setAttribute('viewBox', '0 0 24 24');
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('aria-hidden', 'true');
-    const outline = document.createElementNS(namespace, 'path');
-    outline.setAttribute('d', 'M5 3.75h8.8L19.5 9.5V19A1.5 1.5 0 0 1 18 20.5H5A1.5 1.5 0 0 1 3.5 19V5.25A1.5 1.5 0 0 1 5 3.75Z');
-    outline.setAttribute('stroke', 'currentColor');
-    outline.setAttribute('stroke-width', '1.6');
-    outline.setAttribute('stroke-linejoin', 'round');
-    const fold = document.createElementNS(namespace, 'path');
-    fold.setAttribute('d', 'M13.5 4v4.2c0 .72.58 1.3 1.3 1.3H19');
-    fold.setAttribute('stroke', 'currentColor');
-    fold.setAttribute('stroke-width', '1.6');
-    fold.setAttribute('stroke-linejoin', 'round');
-    const face = document.createElementNS(namespace, 'path');
-    face.setAttribute('d', 'M7.25 14.1c1.05 1.45 2.37 2.15 3.95 2.15s2.9-.7 3.95-2.15M8.25 10.9h.01M14.15 10.9h.01');
-    face.setAttribute('stroke', 'currentColor');
-    face.setAttribute('stroke-width', '1.6');
-    face.setAttribute('stroke-linecap', 'round');
-    svg.append(outline, fold, face);
-}
-
-function createSvgIcon(pathData, viewBox = '0 0 24 24') {
-    const namespace = 'http://www.w3.org/2000/svg';
-    const svg = document.createElementNS(namespace, 'svg');
-    svg.setAttribute('viewBox', viewBox);
-    svg.setAttribute('fill', 'none');
-    svg.setAttribute('aria-hidden', 'true');
-    for (const data of pathData) {
-        const pathElement = document.createElementNS(namespace, 'path');
-        pathElement.setAttribute('d', data);
-        pathElement.setAttribute('stroke', 'currentColor');
-        pathElement.setAttribute('stroke-width', '1.7');
-        pathElement.setAttribute('stroke-linecap', 'round');
-        pathElement.setAttribute('stroke-linejoin', 'round');
-        svg.append(pathElement);
-    }
-    return svg;
-}
-
-function createIconButton(className, label, iconPaths) {
-    const button = createElement('button', className);
-    button.type = 'button';
-    button.setAttribute('aria-label', label);
-    button.title = label;
-    button.append(createSvgIcon(iconPaths));
-    return button;
-}
-
-export function findProseMirrorEditor() {
-    const editorElement = document.querySelector('.qq-msg-editor');
-    for (const instance of new Set(editorElement?.__VUE__ || [])) {
-        try {
-            const getter = instance?.proxy?.getEditor;
-            const value = typeof getter === 'function' ? getter.call(instance.proxy) : getter;
-            const editor = value?.editor || value?.value?.editor || value;
-            if (editor?.view && editor?.schemaInstance) {
-                return editor;
-            }
-        } catch {
-        }
-    }
-    return null;
-}
-
-function findMessageComposer() {
-    const PANEL_ID_LOCAL = PANEL_ID;
-    const knownCandidates = document.querySelectorAll([
-        '.qq-msg-editor',
-        '.ck.ck-content.ck-editor__editable',
-        '[contenteditable="true"]',
-        '.ck-editor__editable',
-        '[role="textbox"]',
-        '[role="combobox"]',
-        '.composer',
-        '.chat-input',
-        '.input-area',
-        '.prosemirror'
-    ].join(','));
-    const seen = new Set();
-    const scored = [];
-    for (const element of knownCandidates) {
-        if (!(element instanceof HTMLElement)) continue;
-        if (seen.has(element)) continue;
-        seen.add(element);
-        const rects = element.getClientRects();
-        if (!rects || rects.length === 0) continue;
-        const id = String(element.id || '');
-        if (id === PANEL_ID_LOCAL || element.closest(`#${PANEL_ID_LOCAL}`)) continue;
-        const rect = element.getBoundingClientRect();
-        if (rect.width < 80 || rect.height < 30) continue;
-        let score = 0;
-        const klass = String(element.className || '');
-        const role = String(element.getAttribute?.('role') || '');
-        if (/qq-msg-editor/i.test(klass)) score += 50;
-        if (/ck-editor__editable|ck-content/i.test(klass)) score += 40;
-        if (/(?:composer|chat-input|input-area|prosemirror|editor)/i.test(klass)) score += 30;
-        if (/textbox|combobox/i.test(role)) score += 20;
-        if (element.isContentEditable) score += 15;
-        // Bigger area more likely to be the chat composer.
-        score += Math.min(10, Math.round((rect.width * rect.height) / 20000));
-        scored.push({ element, score, area: rect.width * rect.height });
-    }
-    if (scored.length) {
-        scored.sort((a, b) => b.score - a.score || b.area - a.area);
-        return scored[0].element;
-    }
-    // Last fallback: search for largest visible contentEditable in the document
-    const allEditable = document.body?.querySelectorAll?.('[contenteditable="true"]') || [];
-    let largest = null;
-    let largestArea = 0;
-    for (const element of allEditable) {
-        if (!(element instanceof HTMLElement)) continue;
-        const id = String(element.id || '');
-        if (id === PANEL_ID_LOCAL || element.closest(`#${PANEL_ID_LOCAL}`)) continue;
-        const rect = element.getBoundingClientRect();
-        const area = rect.width * rect.height;
-        if (rect.width < 80 || rect.height < 30) continue;
-        if (area > largestArea) {
-            largestArea = area;
-            largest = element;
-        }
-    }
-    return largest;
-}
-
-function resolveAbsoluteStickerPath(filePath) {
-    if (!filePath) return '';
-    let resolved = String(filePath || '').replace(/\\/g, '/');
-    const encoded = resolved.split('/').map(part =>
-        encodeURIComponent(part)
-    ).join('/');
-    return 'local:///' + encoded;
-}
-
-async function pasteFileToComposer(file, diskPath) {
-    const composer = findMessageComposer();
-    if (!composer || typeof ClipboardItem !== 'function' || typeof navigator?.clipboard?.write !== 'function') {
-        return false;
-    }
-    try {
-        // Preserve user's current clipboard content (best-effort): read text, restore later
-        let previousText = '';
-        try { previousText = await navigator.clipboard.readText(); } catch { /* ignore */ }
-        const itemPayload = { [file.type || 'image/png']: file };
-        const clipboardItem = new ClipboardItem(itemPayload);
-        await navigator.clipboard.write([clipboardItem]);
-        composer.focus();
-        // Dispatch paste event in the composer
-        const beforeFocus = document.activeElement;
-        try { composer.focus(); } catch { /* ignore */ }
-        const ok = document.execCommand?.('paste');
-        if (!ok) {
-            const pasteEvent = new ClipboardEvent('paste', {
-                bubbles: true,
-                cancelable: true,
-                clipboardData: new DataTransfer()
-            });
-            try {
-                pasteEvent.clipboardData.items.add(file);
-            } catch { /* ignore */ }
-            composer.dispatchEvent(pasteEvent);
-        }
-        // Restore previous clipboard text (best effort)
-        if (previousText) {
-            setTimeout(() => {
-                navigator.clipboard.writeText(previousText).catch(() => {});
-            }, 400);
-        }
-        console.debug('[QQNT-Toolbox] pasteFileToComposer done (execCommand=', ok, ')', { fileName: file.name });
-        return true;
-    } catch (error) {
-        console.warn('[QQNT-Toolbox] pasteFileToComposer 失败:', error?.message || error, { diskPath });
-        return false;
-    }
-}
-
-async function dropFileOnComposer(file, diskPath) {
-    const composer = findMessageComposer();
-    if (!composer) {
-        console.warn('[QQNT-Toolbox] dropFileOnComposer: 找不到 composer 元素 (findMessageComposer 返回 null)');
-        return { ok: false, reason: 'no-composer' };
-    }
-    if (typeof DataTransfer !== 'function' || typeof DragEvent !== 'function') {
-        console.warn('[QQNT-Toolbox] dropFileOnComposer: 浏览器不支持 DataTransfer/DragEvent');
-        return { ok: false, reason: 'no-datatransfer-support' };
-    }
-    try {
-        const transfer = new DataTransfer();
-        transfer.items.add(file);
-        composer.focus();
-        const rect = composer.getBoundingClientRect();
-        const x = Math.max(rect.left + 8, rect.left + rect.width / 2);
-        const y = Math.max(rect.top + 8, rect.top + rect.height / 2);
-        const common = {
-            bubbles: true,
-            cancelable: true,
-            composed: true,
-            clientX: x,
-            clientY: y,
-            screenX: x,
-            screenY: y,
-            buttons: 0,
-            dataTransfer: transfer
-        };
-        composer.dispatchEvent(new DragEvent('dragenter', common));
-        composer.dispatchEvent(new DragEvent('dragover', { ...common, dataTransfer: transfer }));
-        const dropEvent = new DragEvent('drop', { ...common, dataTransfer: transfer });
-        composer.dispatchEvent(dropEvent);
-        // Drop 事件被忽略的常见原因是 event.isTrusted=false（QQ 校验可信事件）。
-        // 用 Clipboard Paste 作为二次注入（更可能成功），但只在 composer DOM 没出现新子节点时再执行
-        const childrenBefore = Array.from(composer.querySelectorAll('msg-img, img, [data-element-type]')).length;
-        await new Promise(resolve => setTimeout(resolve, 50));
-        const childrenAfter = Array.from(composer.querySelectorAll('msg-img, img, [data-element-type]')).length;
-        const dropWorked = childrenAfter > childrenBefore;
-        if (!dropWorked) {
-            const pasteOk = await pasteFileToComposer(file, diskPath);
-            console.debug('[QQNT-Toolbox] drop 未产生新节点 → fallback pasteFileToComposer:', pasteOk);
-            if (!pasteOk) {
-                return { ok: false, reason: 'drop+paste 都未成功', composer: composer.className || composer.tagName };
-            }
-        }
-        console.debug('[QQNT-Toolbox] dropFileOnComposer success:',
-            composer.className || composer.tagName, { fileName: file.name, size: file.size, dropWorked, pasteFallback: !dropWorked });
-        return { ok: true, dropWorked };
-    } catch (error) {
-        console.warn('[QQNT-Toolbox] dropFileOnComposer 异常:', error?.message || error);
-        return { ok: false, reason: error?.message || 'drop-exception' };
-    }
-}
-
-function tryInsertViaEditorSchemas(filePath, picSubType, stickerUrl, fileUrl) {
-    // schema 里的 src/thumbUrl 使用 file:/// URL 或 Blob URL（stickerUrl 参数已经在 insertLocalStickerIntoComposer 里处理好了：内存 blob→file:///→fallback）
-    const absoluteDiskPath = String(filePath || '').replace(/\\/g, '/');
-    // 提供 QQ 可解析的本地文件引用：fileUrl 用真实磁盘路径的 file:/// URL（data: URL 无法映射回文件）。
-    // 这样原生查看器/复制能识别贴纸对应的磁盘文件；src/thumbUrl 仍用 data URL 保证显示不回归。
-    let resolvableFileUrl = '';
-    try {
-        if (absoluteDiskPath) {
-            const encodedPath = absoluteDiskPath.split('/').map(part => encodeURIComponent(part)).join('/');
-            resolvableFileUrl = 'file:///' + encodedPath;
-        }
-    } catch { /* ignore */ }
-    const fileUrlRef = resolvableFileUrl || (fileUrl && !/^data:/i.test(String(fileUrl)) ? fileUrl : '');
-    const payload = {
-        type: 'pic',
-        src: fileUrl || stickerUrl,
-        thumbUrl: fileUrl || stickerUrl,
-        picSubType,
-        summary: '',
-        path: String(filePath || ''),
-        localPath: String(filePath || ''),
-        md5: '',
-        fileUrl: fileUrlRef,
-        url: fileUrl || stickerUrl
-    };
-    const ckeditor = document.querySelector(
-        '.ck.ck-content.ck-editor__editable'
-    )?.ckeditorInstance;
-    if (ckeditor?.model) {
-        try {
-            let inserted = false;
-            ckeditor.model.change(writer => {
-                try {
-                    const selection = ckeditor.model.document.selection;
-                    // 全选/多选（非折叠且非单个元素选中）时：先删除选中内容再插入，实现"清空后添加"。
-                    // 单个图片被点击选中（getSelectedElement() 有值）不删除，避免"点一下旧图再添加新图"误删旧图。
-                    if (!selection.isCollapsed && !selection.getSelectedElement()) {
-                        writer.removeSelection();
-                    }
-                    const position = selection.getFirstPosition();
-                    const image = writer.createElement('msg-img', {
-                        data: JSON.stringify(payload)
-                    });
-                    writer.insert(image, position);
-                    writer.setSelection(writer.createPositionAt(image, 'after'));
-                    inserted = true;
-                } catch (inner) {
-                    inserted = false;
-                    console.warn('[QQNT-Toolbox] CKEditor writer 插入失败:', inner?.message || inner);
-                }
-            });
-            if (inserted) return true;
-        } catch (error) {
-            console.warn('[QQNT-Toolbox] CKEditor model.change 异常:', error?.message || error);
-        }
-    }
-    const editor = findProseMirrorEditor();
-    if (editor?.view && editor?.schemaInstance) {
-        try {
-            const { view, schemaInstance: schema } = editor;
-            const image = schema.nodeFromJSON({
-                type: 'msgPic',
-                attrs: { item: payload }
-            });
-            const state = view.state;
-            // 全选/多选（非折叠且非单个元素选中）时：先删除选中内容再插入，实现"清空后添加"。
-            // 单个图片被点击选中（selection.node 有值）不删除，避免误删旧图。
-            const transaction = state.tr;
-            if (!state.selection.empty && !state.selection.node) {
-                transaction.deleteSelection();
-            }
-            transaction.insert(transaction.selection.head, image);
-            view.dispatch(transaction);
-            view.focus();
-            return true;
-        } catch (error) {
-            console.warn('[QQNT-Toolbox] ProseMirror 插入失败:', error?.message || error);
-        }
-    }
-    return false;
-}
-
-function tryInsertDomImageFallback(fileUrl, stickerUrl, filePath) {
-    const composer = findMessageComposer();
-    if (!composer) return false;
-    try {
-        const img = document.createElement('img');
-        const primary = fileUrl || stickerUrl || '';
-        const fallback = stickerUrl && stickerUrl !== fileUrl ? stickerUrl : '';
-        img.src = primary;
-        img.alt = '';
-        img.setAttribute('data-sticker-injected', '1');
-        img.setAttribute('data-local-path', filePath || '');
-        img.setAttribute('data-file-url', fileUrl || '');
-        img.setAttribute('data-sticker-url', stickerUrl || '');
-        img.style.maxWidth = '200px';
-        img.style.maxHeight = '200px';
-        if (fallback) {
-            img.addEventListener('error', function onImgError() {
-                img.removeEventListener('error', onImgError);
-                try { if (img.src !== fallback) img.src = fallback; } catch { /* ignore */ }
-            });
-        }
-        let inserted = false;
-        if (typeof window.getSelection === 'function') {
-            const sel = window.getSelection();
-            if (sel && sel.rangeCount > 0) {
-                try {
-                    const range = sel.getRangeAt(0);
-                    if (composer.contains(range.commonAncestorContainer)) {
-                        range.deleteContents();
-                        range.insertNode(img);
-                        range.setStartAfter(img);
-                        range.setEndAfter(img);
-                        sel.removeAllRanges();
-                        sel.addRange(range);
-                        inserted = true;
-                    }
-                } catch { /* ignore */ }
-            }
-        }
-        if (!inserted) {
-            composer.appendChild(img);
-        }
-        try {
-            const events = ['input', 'change', 'textInput'];
-            events.forEach(evtName => {
-                try {
-                    const e = new Event(evtName, { bubbles: true, cancelable: true });
-                    composer.dispatchEvent(e);
-                } catch { /* ignore */ }
-            });
-            setTimeout(() => {
-                try {
-                    composer.dispatchEvent(new Event('input', { bubbles: true }));
-                } catch { /* ignore */ }
-            }, 120);
-        } catch { /* ignore */ }
-        return true;
-    } catch (error) {
-        console.warn('[QQNT-Toolbox] tryInsertDomImageFallback 失败:', error?.message || error);
-        return false;
-    }
-}
+// ================================================================
+// 贴纸插入结果追踪系统
+// ================================================================
 
 let _insertingLock = false;
 // 最近成功插入的贴纸路径队列（复制拦截兜底：DOM 解析不到时回退用它）。
@@ -1132,6 +109,7 @@ const _RECENT_INSERTED_MAX = 12;
 const _RECENT_INSERTED_TTL = 30000;
 const _lastInsertedStickerPaths = []; // [{path, at}]
 
+/** 记录最近插入的贴纸路径 */
 function rememberInsertedSticker(filePath) {
     const path = String(filePath || '').trim();
     if (!path) return;
@@ -1172,7 +150,7 @@ function flushStickerDomMarks() {
         const src = String(img.getAttribute('src') || '').trim();
         if (!dataUrl.startsWith('data:')) continue;
         if (!src.startsWith('data:')) continue;
-        const mapped = _stickerPathByDataUrl.get(dataUrl);
+        const mapped = getStickerPathByDataUrl(dataUrl);
         if (!mapped) continue;
         const p = String(mapped).trim();
         if (!p) continue;
@@ -1195,65 +173,8 @@ function markStickerDomAsync(filePath) {
     });
 }
 
-// ===== 复制用的 data URL 缓存 =====
-// 插入成功后把该贴纸的 data URL 缓存到 Map（路径 → {dataUrl, fileName}），
-// Ctrl+C 时同步构造 File/ClipboardItem 写入剪贴板 —— 不经过 IPC，没有
-// transient activation 失效问题（与浏览器多选复制图片行为一致）。
-const _stickerDataUrlCache = new Map(); // path -> {dataUrl, fileName}
-// dataUrl -> path 反向索引（拖拽/复制时精确反查被拖的那张贴纸）
-const _stickerPathByDataUrl = new Map();
-const _COPY_CACHE_MAX = 64;
-
-function cacheStickerDataUrl(filePath, dataUrl) {
-    const p = String(filePath || '').trim();
-    if (!p || typeof dataUrl !== 'string' || !dataUrl.startsWith('data:')) return;
-    const fileName = String(p).split(/[\\/]/).pop() || 'sticker.png';
-    _stickerDataUrlCache.set(p, { dataUrl, fileName });
-    _stickerPathByDataUrl.set(dataUrl, p);
-    if (_stickerDataUrlCache.size > _COPY_CACHE_MAX) {
-        const oldest = _stickerDataUrlCache.keys().next().value;
-        if (oldest !== undefined) {
-            const removed = _stickerDataUrlCache.get(oldest);
-            _stickerDataUrlCache.delete(oldest);
-            if (removed) _stickerPathByDataUrl.delete(removed.dataUrl);
-        }
-    }
-}
-
-// 从 img 元素反查贴纸磁盘路径：data-sticker-path 属性 → data-url/src 反向索引
-function resolveStickerPathFromImg(imgElement) {
-    if (!(imgElement instanceof Element)) return '';
-    // ① img 自身的真实磁盘路径最可靠（拖入的消息图：data-url = 本地路径 / src = appimg:// 或本地路径）。
-    //    必须优先于 data-sticker-path —— 否则消息图被误打标时会把贴纸路径错当成消息图真实路径。
-    const dataUrl = String(imgElement.getAttribute('data-url') || '').trim();
-    if (/^[a-zA-Z]:[\\/]/.test(dataUrl)) return dataUrl;
-    const src = String(imgElement.getAttribute('src') || '').trim();
-    if (/^[a-zA-Z]:[\\/]/.test(src)) return src;
-    // appimg://<urlencoded 本地路径>：拖入的消息图 src 格式
-    if (/^appimg:\/\//i.test(src)) {
-        try {
-            const prefixIdx = src.indexOf('appimg://');
-            const raw = prefixIdx >= 0 ? src.slice(prefixIdx + 'appimg://'.length) : src;
-            const decoded = decodeURIComponent(raw);
-            const candidate = decoded.replace(/\//g, '\\');
-            if (/^[a-zA-Z]:\\/.test(candidate)) return candidate;
-        } catch { /* ignore */ }
-    }
-    // ② 我们注入的标记（data: URL 贴纸需要；拖入消息图在 ① 已命中，不会走到这里）
-    const direct = String(imgElement.getAttribute('data-sticker-path') || '').trim();
-    if (/^[a-zA-Z]:[\\/]/.test(direct)) return direct;
-    const localPath = String(imgElement.getAttribute('data-local-path') || '').trim();
-    if (/^[a-zA-Z]:[\\/]/.test(localPath)) return localPath;
-    // ③ data: URL 反向索引（贴纸标记丢失时的兜底）
-    for (const attr of ['data-url', 'src']) {
-        const url = String(imgElement.getAttribute(attr) || '').trim();
-        if (url.startsWith('data:')) {
-            const mapped = _stickerPathByDataUrl.get(url);
-            if (mapped) return mapped;
-        }
-    }
-    return '';
-}
+// ===== 复制用的 data URL 缓存（已抽离到 local-sticker/path-utils.js：cacheStickerDataUrl /
+//      getStickerPathByDataUrl / normalizeThumbToOri / resolveStickerPathFromImg） =====
 
 export async function insertLocalStickerIntoComposer(filePath, picSubType) {
     if (_insertingLock) {
@@ -1441,130 +362,12 @@ async function insertLocalVideoIntoComposer(filePath) {
     }
 }
 
-function guessImageMime(fileName) {
-    const name = String(fileName || '').toLowerCase();
-    if (name.endsWith('.webp')) return 'image/webp';
-    if (name.endsWith('.png')) return 'image/png';
-    if (name.endsWith('.gif')) return 'image/gif';
-    if (name.endsWith('.jpg') || name.endsWith('.jpeg')) return 'image/jpeg';
-    if (name.endsWith('.bmp')) return 'image/bmp';
-    if (name.endsWith('.svg')) return 'image/svg+xml';
-    return 'image/png';
-}
-
-function countComposerMedia(composer) {
-    if (!composer) {
-        return 0;
-    }
-    const media = new Set();
-    const wrapperSelector = [
-        'msg-img',
-        '[data-type="pic"]',
-        '[data-type="image"]',
-        '[data-type="marketFace"]',
-        '[data-element-type="pic"]'
-    ].join(',');
-    for (const element of composer.querySelectorAll([
-        'img',
-        'msg-img',
-        '[data-type="pic"]',
-        '[data-type="image"]',
-        '[data-type="marketFace"]',
-        '[data-element-type="pic"]'
-    ].join(','))) {
-        const wrapper = element.closest?.(wrapperSelector);
-        media.add(wrapper && composer.contains(wrapper) ? wrapper : element);
-    }
-    return media.size;
-}
-
-function isVisibleControl(element) {
-    return element instanceof HTMLElement &&
-        element.getClientRects().length > 0 &&
-        !element.disabled &&
-        element.getAttribute('aria-disabled') !== 'true';
-}
-
-function findNativeSendButton() {
-    return Array.from(document.querySelectorAll('button, [role="button"], .q-button')).find(element => {
-        if (!isVisibleControl(element)) {
-            return false;
-        }
-        return [
-            element.getAttribute('aria-label'),
-            element.getAttribute('data-title'),
-            element.getAttribute('title'),
-            element.textContent
-        ].some(value => matchesControlLabelValue(value, '发送'));
-    }) || null;
-}
-
-function findNativeEmojiPanel(target) {
-    for (let candidate = target; candidate && candidate !== document.body; candidate = candidate.parentElement) {
-        if (!(candidate instanceof HTMLElement) || candidate.id === PANEL_ID) {
-            continue;
-        }
-        const className = String(candidate.className || '');
-        const knownFloatingPanel = /(?:q-float-card|popover|popup|emoji.*panel|emoticon.*panel|face.*panel|sticker.*panel|expression.*panel|panel.*(?:emoji|emoticon|face|sticker|expression))/i.test(className);
-        const positionedPanel = /panel/i.test(className) &&
-            ['absolute', 'fixed'].includes(getComputedStyle(candidate).position);
-        if ((!knownFloatingPanel && !positionedPanel) || candidate.closest('.qq-msg-editor')) {
-            continue;
-        }
-        const rect = candidate.getBoundingClientRect();
-        if (rect.width >= 220 && rect.height >= 160 &&
-            candidate.querySelectorAll('img, svg').length >= 4) {
-            return candidate;
-        }
-    }
-    return null;
-}
-
-function isNativeDefaultEmojiPanel(panel) {
-    const labeled = Array.from(panel?.querySelectorAll?.(
-        '[aria-label], [data-title], [title], [data-text]'
-    ) || []);
-    let explicitlyInactive = false;
-    for (const element of labeled) {
-        const isDefault = [
-            element.getAttribute('aria-label'),
-            element.getAttribute('data-title'),
-            element.getAttribute('title'),
-            element.getAttribute('data-text')
-        ].some(value => matchesControlLabelValue(value, '默认表情'));
-        if (!isDefault) {
-            continue;
-        }
-        for (let control = element; control && control !== panel; control = control.parentElement) {
-            if (control.getAttribute('aria-selected') === 'true' ||
-                control.getAttribute('aria-pressed') === 'true' ||
-                control.getAttribute('data-active') === 'true' ||
-                /(?:^|[-_\s])(active|selected|current)(?:$|[-_\s])/i.test(String(control.className || ''))) {
-                return true;
-            }
-            explicitlyInactive ||= control.getAttribute('aria-selected') === 'false' ||
-                control.getAttribute('aria-pressed') === 'false' ||
-                control.getAttribute('data-active') === 'false';
-        }
-    }
-    if (explicitlyInactive) {
-        return false;
-    }
-    const visibleText = String(panel?.innerText || '');
-    return visibleText.includes('最近表情') &&
-        visibleText.includes('超级表情');
-}
-
-function packIdentity(pack) {
-    return `${pack?.recent === true ? 'recent' : 'pack'}:${pack?.dirPath || ''}:${pack?.label || ''}`;
-}
-
-function consumeEvent(event) {
-    event.preventDefault();
-    event.stopPropagation();
-    event.stopImmediatePropagation?.();
-}
-
+// ================================================================
+// 本地贴纸面板控制器（核心 UI 逻辑）
+// 作用：负责贴纸面板的渲染、与编辑器/工具栏的交互、右键菜单注入、
+//       批量选图导出、复制/拖拽导出、贴纸查看器、联想输入等全部
+//       面板端功能。内部按功能划分若干子函数，各子段见函数名注释。
+// ================================================================
 export function createLocalStickerController(options = {}) {
     let root = null;
     let headerTitle = null;
@@ -1576,7 +379,8 @@ export function createLocalStickerController(options = {}) {
     let storeConfigKey = '';
     // store 数据被外部改动（添加/删除/移动贴纸）后置 true，下次打开面板强制重建 DOM
     let _storeDirty = false;
-    let activePackKey = '';
+    let activePackKey = '';         // 当前显示内容的分组（真正切换进去的分组）
+    let highlightedPackKey = '';    // 分组栏高亮选择（滚轮/方向键导航，Enter 才真正切换）
     let requestRevision = 0;
     let noticeTimer = 0;
     let noticeEl = null;
@@ -1600,10 +404,15 @@ export function createLocalStickerController(options = {}) {
     let _currentGrid = null;
     // ===== 批量选取 =====
     let _batchMode = false;          // 是否处于批量选取模式
+    let _batchInsertActive = false;   // 批量拖入输入框进行中（静默 remember，避免面板闪空白）
     let _batchSelected = new Set();  // 已选贴纸路径
     let _batchOrder = [];            // 保持点选顺序的路径数组
     let _batchBar = null;            // 批量操作条 DOM（面板内容区顶部）
     let _batchRangeAnchor = '';      // SHIFT 范围选取锚点（最后一次普通点击的贴纸路径）
+    // ===== 分组拖拽排序 =====
+    let packDrag = null;            // 分组拖拽会话（pointerId / button / 起始坐标 / 是否移动过 / ghost）
+    let _lastPackDragEnd = 0;       // 最近一次分组拖拽结束时间戳（用于抑制松手后的误点击切分组）
+    let packDragAutoScrollFrame = 0; // 分组拖拽边缘自动滚动 rAF
 
     const getConfig = () => normalizeLocalStickerPanelConfig(
         options.getConfig?.()?.localStickers
@@ -1734,6 +543,7 @@ export function createLocalStickerController(options = {}) {
         }
         currentPack = pack;
         activePackKey = packIdentity(pack);
+        highlightedPackKey = activePackKey; // 真正切换后高亮跟随（导航仅移动高亮，不触发这里）
         // 清理上一次面板的分批状态
         if (_batchScrollListener) {
             content.removeEventListener('scroll', _batchScrollListener);
@@ -1920,7 +730,7 @@ export function createLocalStickerController(options = {}) {
             if (_renderBatchIndex >= _lazyStickers.length) return false;
             // 队列背压：只根据「待预加载的队列长度」判断（队列本身会快速消化），
             // 不能用缓存大小当背压信号——缓存是常驻内存会一直保留，用它会卡死后续追加
-            if (_preloadQueue.length >= 800) {
+            if (getPreloadQueueLength() >= 800) {
                 // 队列还没消化完，稍后再试
                 if (!_batchBackoffTimer) {
                     _batchBackoffTimer = setTimeout(() => {
@@ -1993,13 +803,15 @@ export function createLocalStickerController(options = {}) {
                 }
                 const renderedH = getRenderedHeight();
                 const scrollBottom = content.scrollTop + content.clientHeight;
+                if (scrollBottom > renderedH) {
+                    // 视口超出已渲染内容（快速跳转/End/恢复位置）：
+                    // 渲染到覆盖视口为止，避免"只追加一批后无后续 scroll 事件 → 视口空白卡住"
+                    renderToViewport();
+                    return;
+                }
                 if (scrollBottom >= renderedH - 600) {
                     // 拖到已渲染内容末尾 → 追加一批
                     appendBatch();
-                } else if (scrollBottom > renderedH) {
-                    // 快速拖动跳转/恢复位置：渲染到视口并优先加载视口缓存
-                    renderToViewport();
-                    return;
                 }
                 preloadViewport();
             });
@@ -2048,19 +860,17 @@ export function createLocalStickerController(options = {}) {
             });
         }
 
-        for (const button of packBar.querySelectorAll('.qls-pack')) {
-            const selected = button.dataset.packKey === activePackKey;
-            button.dataset.active = String(selected);
-            button.setAttribute('aria-pressed', String(selected));
-            if (selected) {
-                button.scrollIntoView({ block: 'nearest', inline: 'nearest' });
-            }
-        }
+        updatePackBarHighlight();
+        // 聚焦当前分组按钮，打开面板后左右键可直接激活预选
+        if (activePackKey) focusPackButton(activePackKey);
     }
 
     function renderPackBar(packs) {
         const actions = packBar.querySelector('.qls-actions');
-        packBar.querySelector('.qls-pack-list')?.remove();
+        const prevList = packBar.querySelector('.qls-pack-list');
+        // 重建前保存分组栏横向滚动位置（排序/重排后视野不丢失）
+        const prevScrollLeft = prevList instanceof HTMLElement ? prevList.scrollLeft : 0;
+        prevList?.remove();
         const list = createElement('div', 'qls-pack-list');
         for (const pack of packs) {
             const button = createElement('button', 'qls-pack');
@@ -2079,9 +889,299 @@ export function createLocalStickerController(options = {}) {
             } else {
                 button.dataset.fallback = (pack.label || '?').slice(0, 1);
             }
+            // 分组拖拽排序：pointer 事件实现横向拖拽换位（拖完松手才落盘保存）。
+            // 注意：move/up/cancel 委托绑定在 list 容器上（capture 也设在 list 上），
+            // 因为拖拽中按钮会被 insertBefore 移动，把 capture 设在容器上更稳定，
+            // 能保证 pointer 事件流不中断，支持连续拖拽多格
+            button.addEventListener('pointerdown', e => startPackDrag(e, button));
             list.append(button);
         }
         packBar.insertBefore(list, actions);
+        // 恢复分组栏横向滚动位置
+        if (prevScrollLeft > 0) {
+            list.scrollLeft = prevScrollLeft;
+        }
+        // 分组栏滚轮：只移动高亮选择 + 视野（不真正切换分组，Enter 才切换）
+        list.addEventListener('wheel', e => {
+            const delta = e.deltaY || e.deltaX;
+            if (!delta) return;
+            e.preventDefault();
+            navigatePackHighlight(delta > 0 ? 1 : -1);
+        }, { passive: false });
+        // 拖拽事件委托在容器上：capture 设在 list（拖拽期间不会被 insertBefore 移动），
+        // 事件流稳定不中断，支持连续拖拽多格
+        list.addEventListener('pointermove', updatePackDrag);
+        list.addEventListener('pointerup', endPackDrag);
+        list.addEventListener('pointercancel', cancelPackDrag);
+    }
+
+    // 分组栏高亮导航（滚轮/左右方向键）：只移动高亮选择 + 滚动视野，
+    // 不调用 renderPack（不切换分组内容、不触发大量表情加载）
+    // 起始点：当前高亮 → 当前分组 → 第一个分组（打开面板后直接按左右键即可激活）
+    function navigatePackHighlight(dir) {
+        const packs = store?.stickerPacks;
+        if (!Array.isArray(packs) || packs.length < 2) return;
+        let idx = packs.findIndex(p => packIdentity(p) === highlightedPackKey);
+        if (idx < 0) idx = packs.findIndex(p => packIdentity(p) === activePackKey);
+        if (idx < 0) idx = 0;
+        const next = idx + dir;
+        if (next < 0 || next >= packs.length) return;
+        highlightedPackKey = packIdentity(packs[next]);
+        updatePackBarHighlight();
+        // 把焦点移到高亮按钮（focus outline 跟随预选，用户看到"选中框"跟着导航走）
+        focusPackButton(highlightedPackKey);
+    }
+
+    // 让分组栏状态跟随 highlightedPackKey（预选条）和 activePackKey（当前分组框）
+    // data-preview  = 预选条（下划线），跟随导航但不切换内容
+    // data-active   = 当前分组框（背景高亮），标记真正进入的分组
+    function updatePackBarHighlight() {
+        const list = packBar.querySelector('.qls-pack-list');
+        if (!(list instanceof HTMLElement)) return;
+        for (const button of list.querySelectorAll('.qls-pack')) {
+            const isPreview = button.dataset.packKey === highlightedPackKey;
+            const isCurrent = button.dataset.packKey === activePackKey;
+            button.dataset.preview = String(isPreview);
+            button.dataset.active = String(isCurrent);
+            // aria-pressed 反映当前分组（回车确认后），而非预选
+            button.setAttribute('aria-pressed', String(isCurrent));
+        }
+        scrollPackIntoView(highlightedPackKey);
+    }
+
+    // 聚焦到指定分组按钮（让 focus outline 选中框跟随）
+    function focusPackButton(packKey) {
+        const list = packBar.querySelector('.qls-pack-list');
+        if (!(list instanceof HTMLElement)) return;
+        const button = list.querySelector(`.qls-pack[data-pack-key="${CSS.escape(String(packKey || ''))}"]`);
+        if (button instanceof HTMLElement) {
+            button.focus({preventScroll: true});
+        }
+    }
+
+    // ===== 分组拖拽排序（横向一行，按 x 坐标相邻交换 + ghost 跟手 + 边缘自动滚动） =====
+    function startPackDrag(event, button) {
+        if (event.button !== 0 || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) {
+            return;
+        }
+        if (packDrag) {
+            return;
+        }
+        const list = button?.parentElement;
+        if (!(list instanceof HTMLElement)) {
+            return;
+        }
+        // 注意：这里不创建 ghost、不启动自动滚动——只有真正拖动（updatePackDrag 里 moved=true）才创建，
+        // 保证"点一下 = 正常切换分组"，"按住拖动 = 拖拽排序"
+        packDrag = {
+            pointerId: event.pointerId,
+            button,
+            list,
+            ghost: null,
+            startX: event.clientX,
+            startY: event.clientY,
+            lastX: event.clientX,
+            lastY: event.clientY,
+            moved: false
+        };
+        // 注意：这里不 setPointerCapture——一旦在每次 pointerdown（包括普通点击）时 capture，
+        // 后续 click 事件会被重定向到 list 容器，handlePanelClick 里 closest('.qls-pack')
+        // 找不到按钮，导致"点击分组进不去"。capture 只在真正开始拖动时才设置（见 activatePackDragVisuals）。
+        // 这里也不 preventDefault，避免阻断正常的"点击切分组"；
+        // 只有真正拖拽过（endPackDrag 里 moved=true）才抑制后续 click
+    }
+
+    // 真正开始拖动时才调用：设置 pointer capture（保证事件流稳定）+ 创建跟手 ghost + 启动边缘自动滚动 rAF
+    function activatePackDragVisuals() {
+        const drag = packDrag;
+        if (!drag || !(drag.button instanceof HTMLElement) || !(drag.list instanceof HTMLElement)) {
+            return;
+        }
+        // capture 设在 list 容器上（拖拽期间 list 不会被 insertBefore 移动），
+        // 事件流稳定，保证 pointermove/pointerup 持续派发到 list 的委托监听器。
+        // 仅在此处（真正拖动时）设置，普通点击不 capture，click 才能正常命中分组按钮
+        try {
+            drag.list.setPointerCapture?.(drag.pointerId);
+        } catch { /* ignore */ }
+        try {
+            const rect = drag.button.getBoundingClientRect();
+            const ghost = drag.button.cloneNode(true);
+            ghost.classList.add('qls-reorder-ghost');
+            ghost.setAttribute('aria-hidden', 'true');
+            ghost.style.left = `${rect.left}px`;
+            ghost.style.top = `${rect.top}px`;
+            ghost.style.width = `${rect.width}px`;
+            ghost.style.height = `${rect.height}px`;
+            document.body.append(ghost);
+            drag.ghost = ghost;
+        } catch { /* ignore */ }
+        packDragAutoScrollFrame = requestAnimationFrame(runPackDragAutoScroll);
+    }
+
+    function runPackDragAutoScroll() {
+        const drag = packDrag;
+        if (!drag || !(drag.list instanceof HTMLElement)) {
+            packDragAutoScrollFrame = 0;
+            return;
+        }
+        const rect = drag.list.getBoundingClientRect();
+        const edge = 40;
+        const x = drag.lastX;
+        let delta = 0;
+        if (x < rect.left + edge) {
+            delta = -Math.ceil((rect.left + edge - x) / 4);
+        } else if (x > rect.right - edge) {
+            delta = Math.ceil((x - rect.right + edge) / 4);
+        }
+        if (delta) {
+            const step = Math.max(-20, Math.min(20, delta));
+            drag.list.scrollLeft += step;
+        }
+        packDragAutoScrollFrame = requestAnimationFrame(runPackDragAutoScroll);
+    }
+
+    function updatePackDrag(event) {
+        const drag = packDrag;
+        if (!drag || drag.pointerId !== event.pointerId) {
+            return;
+        }
+        drag.lastX = event.clientX;
+        drag.lastY = event.clientY;
+        if (!drag.moved && Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 5) {
+            return;
+        }
+        if (!drag.moved) {
+            // 首次越过阈值：真正开始拖动，此时才创建 ghost / 启动自动滚动
+            drag.moved = true;
+            activatePackDragVisuals();
+        }
+        // ghost 跟手
+        if (drag.ghost instanceof HTMLElement) {
+            drag.ghost.style.transform =
+                `translate3d(${event.clientX - drag.startX}px, ${event.clientY - drag.startY}px, 0)`;
+        }
+        const button = drag.button;
+        const list = drag.list;
+        if (!(button instanceof HTMLElement) || !(list instanceof HTMLElement)) {
+            return;
+        }
+        // 越过下一个分组中点 → 往后换；越过上一个分组中点 → 往前换（避免来回横跳）
+        const next = button.nextElementSibling;
+        if (next instanceof HTMLElement && next.classList.contains('qls-pack')) {
+            const rect = next.getBoundingClientRect();
+            if (event.clientX > rect.left + rect.width / 2) {
+                list.insertBefore(button, next.nextElementSibling);
+                return;
+            }
+        }
+        const prev = button.previousElementSibling;
+        if (prev instanceof HTMLElement && prev.classList.contains('qls-pack')) {
+            const rect = prev.getBoundingClientRect();
+            if (event.clientX < rect.left + rect.width / 2) {
+                list.insertBefore(button, prev);
+            }
+        }
+    }
+
+    function endPackDrag(event) {
+        const drag = packDrag;
+        if (!drag || drag.pointerId !== event.pointerId) {
+            return;
+        }
+        packDrag = null;
+        if (packDragAutoScrollFrame) {
+            cancelAnimationFrame(packDragAutoScrollFrame);
+            packDragAutoScrollFrame = 0;
+        }
+        if (drag.ghost instanceof HTMLElement) {
+            drag.ghost.remove();
+        }
+        const list = drag.button?.parentElement;
+        try {
+            list?.releasePointerCapture?.(event.pointerId);
+        } catch { /* ignore */ }
+        if (!drag.moved) {
+            // 未拖拽（普通点击）：不 preventDefault——取消 pointerup 会抑制后续 click，
+            // 导致"点击分组进不去"。仅真正拖拽过才阻止误触发的 click。
+            return;
+        }
+        event.preventDefault?.();
+        _lastPackDragEnd = performance.now();
+        // 从 DOM 顺序收集新分组顺序 → 落盘保存
+        if (!(list instanceof HTMLElement)) {
+            return;
+        }
+        const orderedKeys = Array.from(list.querySelectorAll('.qls-pack[data-pack-key]'))
+            .map(b => String(b.dataset.packKey || ''));
+        if (orderedKeys.length >= 2) {
+            persistPackOrder(orderedKeys);
+        }
+    }
+
+    function cancelPackDrag(event) {
+        const drag = packDrag;
+        if (!drag || drag.pointerId !== event.pointerId) {
+            return;
+        }
+        packDrag = null;
+        if (packDragAutoScrollFrame) {
+            cancelAnimationFrame(packDragAutoScrollFrame);
+            packDragAutoScrollFrame = 0;
+        }
+        if (drag.ghost instanceof HTMLElement) {
+            drag.ghost.remove();
+        }
+        try {
+            drag.button?.parentElement?.releasePointerCapture?.(event.pointerId);
+        } catch { /* ignore */ }
+    }
+
+    // 保存分组顺序：把 packKey 数组映射成 dirPath 数组后调桥接接口，成功后用返回 store 重排分组栏
+    function persistPackOrder(orderedPackKeys) {
+        const packs = Array.isArray(store?.stickerPacks) ? store.stickerPacks : [];
+        const byKey = new Map(packs.map(p => [packIdentity(p), p]));
+        const orderedPaths = orderedPackKeys
+            .map(key => byKey.get(key)?.dirPath)
+            .filter(Boolean);
+        if (!orderedPaths.length) {
+            return;
+        }
+        const update = getBridge()?.updateLocalStickerPackOrder;
+        if (typeof update !== 'function') {
+            if (!root.hidden) {
+                setNotice('分组排序接口不可用（桥接未初始化）', true);
+            }
+            return;
+        }
+        Promise.resolve(update(orderedPaths, getAccountUin()))
+            .then(result => {
+                if (result?.ok === true) {
+                    if (!root.hidden) {
+                        setNotice('分组排序已保存', false);
+                    }
+                    if (result?.store?.status === 'success') {
+                        store = result.store;
+                        storeConfigKey = getStoreConfigKey();
+                        renderPackBar(store.stickerPacks || []);
+                        // 重排后保持当前选中分组高亮
+                        for (const b of packBar.querySelectorAll('.qls-pack')) {
+                            const selected = b.dataset.packKey === activePackKey;
+                            b.dataset.active = String(selected);
+                            b.setAttribute('aria-pressed', String(selected));
+                        }
+                    }
+                } else {
+                    if (!root.hidden) {
+                        setNotice('分组排序保存失败：' + (result?.msg || result?.reason || String(result || '')), true);
+                    }
+                    options.onError?.({ message: 'update pack order failed: ' + (result?.reason || '') });
+                    loadStore(true, false); // 回滚显示到磁盘顺序
+                }
+            })
+            .catch(error => {
+                options.onError?.(error);
+                loadStore(true, false);
+            });
     }
 
     let stickerKeywordIndex = [];
@@ -2233,7 +1333,8 @@ export function createLocalStickerController(options = {}) {
         }
         try {
             const result = await remember(stickerPath, getAccountUin());
-            if (!root.hidden && result?.store?.status === 'success') {
+            // 批量插入（一次拖入多张）时静默：不逐张整组重渲染，避免面板闪空白
+            if (!root.hidden && result?.store?.status === 'success' && !_batchInsertActive) {
                 renderStore(result.store, activePackKey);
             }
         } catch {
@@ -2394,15 +1495,30 @@ export function createLocalStickerController(options = {}) {
                 }
                 return;
             }
+            // 非批量模式：CTRL/Command/SHIFT + 左击 → 快速进入批量选择状态并选中该贴纸。
+            // 进入后无需再按住修饰键：左击=单选切换，SHIFT+左击=范围选择
+            if (event.ctrlKey || event.metaKey || event.shiftKey) {
+                enterBatchMode(sticker.dataset.stickerPath);
+                return;
+            }
             activateSticker(sticker.dataset.stickerPath, event);
             return;
         }
         const packButton = event.target.closest?.('.qls-pack[data-pack-key]');
         if (packButton && root.contains(packButton)) {
+            // 拖拽排序刚结束：抑制本次点击（防止松手后误切分组）
+            if (performance.now() - _lastPackDragEnd < 250) {
+                return;
+            }
             const pack = store?.stickerPacks?.find(item =>
                 packIdentity(item) === packButton.dataset.packKey
             );
             if (pack) {
+                // 点击相同分组：不强制刷新（避免重复渲染卡顿），只同步高亮/焦点
+                if (packIdentity(pack) === activePackKey) {
+                    updatePackBarHighlight();
+                    return;
+                }
                 renderPack(pack);
             }
             return;
@@ -2642,18 +1758,45 @@ export function createLocalStickerController(options = {}) {
             } else if (!targetRow.items.length) {
                 insertBefore = null;
             }
+            // 行"右端"（x 超过当前行最后一个元素、y 仍在本行内）：目标是"本行行尾"，
+            // 等价于插到下一行第一个元素之前；而不是 append 到整组末尾——
+            // append 会把被拖贴纸从行中间瞬间甩到最底部 → 几何每帧翻转 →
+            // 双帧确认在"行尾/下一行首"来回横跳 → 右端/窗口边缘疯狂抽搐。
+            if (!decided && nextRowIndex >= 0 && nextRowIndex < rows.length) {
+                const nextRow = rows[nextRowIndex];
+                nextRow.items.sort((a, b) => a.rect.left - b.rect.left);
+                if (nextRow.items.length) {
+                    insertBefore = nextRow.items[0].button;
+                    decided = true;
+                }
+            }
         }
         const gridRect = grid.getBoundingClientRect();
         const insidePanel = x >= gridRect.left - 24 && x <= gridRect.right + 24
             && y >= gridRect.top - 24 && y <= gridRect.bottom + 24;
+        // 底部+右侧"空白区"（指针在最后一行下方 或 超出网格右界）：
+        // 该区域没有可落位的格子，唯一目标是"末尾插入"。用 endZone 标记（滞后）——
+        // 一旦进入整区就固定为末尾落点，指针在区内微动不再于"append/换行中点"之间横跳 → 不再抽搐；
+        // 移出该区后自动恢复正常落点。
+        try {
+            const lastRow = rows[rows.length - 1];
+            const lastItem = lastRow && lastRow.items.length ? lastRow.items[lastRow.items.length - 1] : null;
+            const lastRowBottom = lastRow ? lastRow.bottom : gridRect.bottom;
+            const lastItemRight = lastItem ? lastItem.rect.right : gridRect.right;
+            session.endZone = (
+                (x > gridRect.right - 4) ||                                     // 超出网格右边界
+                (y > lastRowBottom - 6) ||                                      // 低于最后一行元素底部（整个网格下方空白区）
+                (y > lastRowBottom - 12 && x > lastItemRight - 40)              // 最后一行下方右侧空白
+            );
+        } catch { session.endZone = false; }
         if (insidePanel) {
+            // 单张与批量统一走"双帧确认"落位：消除上下两行贴纸之间的来回横跳，
+            // 拖拽过程依旧即时跟手（仅要求连续两帧同一落点才真正移动 DOM）
             if (batchDrag) {
                 // 批量整组移动：先只做几何计算（不碰 DOM），落点连续两帧一致才真正移动
                 applyBatchDragMove(grid, buttons, insertBefore, session);
-            } else if (insertBefore) {
-                grid.insertBefore(sourceButton, insertBefore);
             } else {
-                grid.append(sourceButton);
+                applySingleDragMove(grid, buttons, insertBefore, session);
             }
         }
     }
@@ -2675,7 +1818,8 @@ export function createLocalStickerController(options = {}) {
 
     // 批量拖拽落位：双帧确认 + DOM 最小改动，消除"两张图之间来回横跳"的抽搐
     function applyBatchDragMove(grid, others, insertBefore, session) {
-        const gap = batchGapIndex(others, insertBefore);
+        // 底部/右侧空白区：固定末尾落点（稳定），其余区域走双帧确认
+        const gap = session.endZone ? others.length : batchGapIndex(others, insertBefore);
         if (gap === session.batchGap) {
             session.batchPendingGap = null;
             return;
@@ -2705,6 +1849,28 @@ export function createLocalStickerController(options = {}) {
         }
     }
 
+    // 单张拖拽落位：与批量一致的双帧确认
+    // （消除"两个贴纸之间/上下行之间"落点每帧横跳导致的抖动；
+    //  只有连续两帧同一落点才移动 DOM，拖拽因此跟手且稳定）
+    function applySingleDragMove(grid, others, insertBefore, session) {
+        const source = session.stickerButton;
+        if (!source) return;
+        // 底部/右侧空白区：固定末尾落点（稳定）
+        const gap = session.endZone ? others.length : batchGapIndex(others, insertBefore);
+        if (gap === session.batchGap) { session.batchPendingGap = null; return; }
+        if (session.batchPendingGap === gap) {
+            // 连续两帧同一落点 → 落位
+            session.batchGap = gap;
+            session.batchPendingGap = null;
+            const anchor = others[gap] || null;
+            if (anchor && anchor.isConnected) grid.insertBefore(source, anchor);
+            else grid.append(source);
+        } else {
+            // 只记录候选，等待下一帧确认
+            session.batchPendingGap = gap;
+        }
+    }
+
     function runReorderAutoScroll() {
         if (pointerSession?.mode !== 'reorder' || !content) {
             reorderFrame = 0;
@@ -2721,6 +1887,7 @@ export function createLocalStickerController(options = {}) {
         }
         if (delta) {
             content.scrollTop += Math.max(-20, Math.min(20, delta));
+            // 滚动跟随：滚动时也重算落点，贴纸跟手滚动
             updateStickerReorder(pointerSession.lastX, y);
         }
         reorderFrame = requestAnimationFrame(runReorderAutoScroll);
@@ -2965,6 +2132,29 @@ export function createLocalStickerController(options = {}) {
         }
         if (dragOutToComposer) {
             event.preventDefault?.();
+            // 批量模式下拖拽已选中的贴纸 → 整组插入输入框（逐张错峰插入，避免打断 ProseMirror 提交）
+            if (_batchMode && _batchSelected.has(stickerPath)) {
+                const groupPaths = selectedBatchPaths();
+                if (groupPaths.length > 1) {
+                    dlog('log', '批量拖拽整组插入输入框:', groupPaths.length, '张');
+                    // 构造与"点击插入"等价的假事件：ctrlKey=true 保持面板不关、按实际 dragout 手势判定
+                    const dragEv = {
+                        ctrlKey: true,
+                        altKey: event && 'altKey' in event ? !!event.altKey : true,
+                        type: 'drag'
+                    };
+                    _batchInsertActive = true;
+                    groupPaths.forEach((p, idx) => {
+                        window.setTimeout(() => {
+                            try { activateSticker(p, dragEv); } catch { /* ignore */ }
+                        }, idx * 140);
+                    });
+                    const doneAt = groupPaths.length * 140 + 160;
+                    // 结束后退出静默并关面板
+                    window.setTimeout(() => { _batchInsertActive = false; try { close(); } catch {} }, doneAt);
+                    return { movedOutside: true, dragOutToComposer: true, batchInsert: groupPaths.length };
+                }
+            }
             console.debug('[QQNT-Toolbox] drag out drop to composer detected → activateSticker:', { stickerPath });
             setTimeout(() => activateSticker(stickerPath, event), 0);
         }
@@ -2996,12 +2186,7 @@ export function createLocalStickerController(options = {}) {
     }
 
     function clearStickerBlobCache() {
-        for (const [key, val] of _blobUrlCache) {
-            try { if (val?.url) URL.revokeObjectURL(val.url); } catch {}
-        }
-        _blobUrlCache.clear();
-        _preloadQueue.length = 0;
-        _preloadActive = false;
+        clearBlobCaches();
         dlog('log', '贴纸 Blob 缓存已清理');
     }
 
@@ -3052,7 +2237,7 @@ export function createLocalStickerController(options = {}) {
             media.dataset.loadFailed = '';
             media.dataset.retryCount = '0';
             media.dataset.srcType = 'loading';
-            _blobUrlCache.delete(filePath);
+            invalidateBlobCache(filePath);
             media.removeAttribute('src');
             // 重新挂载一次性加载/失败监听：
             // createStickerPreview 里 button 的 load 监听是 once:true，首次加载时已被消费；
@@ -3185,7 +2370,7 @@ export function createLocalStickerController(options = {}) {
         _batchMode = true;
         _batchSelected.clear();
         _batchOrder = [];
-        _batchRangeAnchor = '';
+        _batchRangeAnchor = initialPath || ''; // 初始点击的表情作为锚点，SHIFT+左击下一个可直接范围选择
         if (initialPath) {
             _batchSelected.add(initialPath);
             _batchOrder.push(initialPath);
@@ -3289,8 +2474,11 @@ export function createLocalStickerController(options = {}) {
         let index = 0;
         const runNext = () => {
             if (index >= list.length) {
+                const okCount = list.length - errors.length;
                 if (errors.length) {
-                    setNotice(`移动完成（${list.length - errors.length}/${list.length} 成功），${errors.length} 张失败`, true);
+                    setNotice(`移动完成（${okCount}/${list.length} 成功），${errors.length} 张失败`, true);
+                } else if (list.length > 1) {
+                    setNotice(`已移动到目标分组（${okCount}/${list.length} 成功）`, false);
                 } else {
                     setNotice('已移动到目标分组', false);
                 }
@@ -3351,6 +2539,19 @@ export function createLocalStickerController(options = {}) {
                     }
                 }
             });
+            // 放到最后：与"移至最前"对称，把贴纸移到分组末尾（支持批量）
+            actions.push({
+                label: _batchMode && _batchSelected.has(stickerPath) && _batchSelected.size > 1
+                    ? `放到最后（${_batchSelected.size}）`
+                    : '放到最后',
+                run: () => {
+                    if (_batchMode && _batchSelected.has(stickerPath)) {
+                        moveStickersToBack(selectedBatchPaths());
+                    } else {
+                        moveStickerToBack(stickerPath);
+                    }
+                }
+            });
             actions.push({
                 label: '修改备注',
                 run: () => renameStickerFromMenu(stickerPath)
@@ -3364,8 +2565,16 @@ export function createLocalStickerController(options = {}) {
                 run: () => enterBatchMode(stickerPath)
             });
             actions.push({
-                label: '移动到…',
-                run: () => openStickerMoveDialog(stickerPath)
+                label: _batchMode && _batchSelected.has(stickerPath) && _batchSelected.size > 1
+                    ? `移动到…（${_batchSelected.size}）`
+                    : '移动到…',
+                run: () => {
+                    if (_batchMode && _batchSelected.has(stickerPath) && _batchSelected.size > 1) {
+                        openStickerMoveDialog(selectedBatchPaths());
+                    } else {
+                        openStickerMoveDialog(stickerPath);
+                    }
+                }
             });
         }
         if (isRecent) {
@@ -3392,6 +2601,22 @@ export function createLocalStickerController(options = {}) {
         consumeEvent(event);
         if (stickerButton && root.contains(stickerButton)) {
             showStickerContextMenu(event, stickerButton, stickerButton.dataset.stickerPath);
+            return;
+        }
+        // 分组右键：显示排序菜单（🢢最左 / 左移🢦 / 右移🢧 / 最右🢣）
+        const packButton = event.target.closest?.('.qls-pack[data-pack-key]');
+        if (packButton && root.contains(packButton)) {
+            showPackContextMenu(event, packButton);
+            return;
+        }
+        // 标题栏右键：显示"重命名分组"（等同于双击标题编辑）
+        if (currentPack?.dirPath && currentPack.recent !== true && event.target.closest?.('.qls-header')) {
+            openContextMenu(event, [
+                {
+                    label: '重命名分组',
+                    run: () => openPackRenameDialog()
+                }
+            ]);
             return;
         }
         // 批量选取模式下，空白处右击：全选 / 退出
@@ -3456,7 +2681,7 @@ export function createLocalStickerController(options = {}) {
         }
         const actions = [];
         actions.push({
-            label: '清理缓存内存',
+            label: '清理内存缓存',
             run: () => {
                 clearStickerBlobCache();
                 loadStore(true, false);
@@ -3464,6 +2689,90 @@ export function createLocalStickerController(options = {}) {
             }
         });
         openContextMenu(event, actions);
+    }
+
+    // 分组右键菜单：提供分组排序操作（🢢最左 / 左移🢦 / 右移🢧 / 最右🢣）
+    function showPackContextMenu(event, packButton) {
+        const packKey = String(packButton.dataset.packKey || '');
+        const packs = Array.isArray(store?.stickerPacks) ? store.stickerPacks : [];
+        const index = packs.findIndex(p => packIdentity(p) === packKey);
+        if (index < 0) {
+            return;
+        }
+        const total = packs.length;
+        const actions = [
+            {
+                label: '🢢 最左',
+                run: () => movePackToEdge(packKey, 'start')
+            },
+            {
+                label: '左移🢦',
+                run: () => movePackBy(packKey, -1)
+            },
+            {
+                label: '右移🢧',
+                run: () => movePackBy(packKey, 1)
+            },
+            {
+                label: '最右🢣',
+                run: () => movePackToEdge(packKey, 'end')
+            }
+        ];
+        openContextMenu(event, actions);
+    }
+
+    // 分组排序：把某个分组左移/右移一位（移动后把该分组滚动进可视区域，方便确认移动成功）
+    function movePackBy(packKey, delta) {
+        const packs = Array.isArray(store?.stickerPacks) ? [...store.stickerPacks] : [];
+        const index = packs.findIndex(p => packIdentity(p) === packKey);
+        if (index < 0) {
+            return;
+        }
+        const target = index + delta;
+        if (target < 0 || target >= packs.length) {
+            return;
+        }
+        const [item] = packs.splice(index, 1);
+        packs.splice(target, 0, item);
+        renderPackBar(packs);
+        scrollPackIntoView(packKey);
+        persistPackOrder(packs.map(p => packIdentity(p)));
+    }
+
+    // 分组排序：把某个分组移到最左 / 最右（移动后把该分组滚动进可视区域，方便确认移动成功）
+    function movePackToEdge(packKey, edge) {
+        const packs = Array.isArray(store?.stickerPacks) ? [...store.stickerPacks] : [];
+        const index = packs.findIndex(p => packIdentity(p) === packKey);
+        if (index < 0) {
+            return;
+        }
+        const [item] = packs.splice(index, 1);
+        if (edge === 'start') {
+            packs.unshift(item);
+        } else {
+            packs.push(item);
+        }
+        renderPackBar(packs);
+        scrollPackIntoView(packKey);
+        persistPackOrder(packs.map(p => packIdentity(p)));
+    }
+
+    // 把某个分组按钮滚动进分组栏可视区域（只滚分组栏自己的 scrollLeft，不动页面其他滚动容器）
+    function scrollPackIntoView(packKey) {
+        try {
+            const list = packBar.querySelector('.qls-pack-list');
+            const button = list?.querySelector(`.qls-pack[data-pack-key="${CSS.escape(String(packKey || ''))}"]`);
+            if (!(list instanceof HTMLElement) || !(button instanceof HTMLElement)) {
+                return;
+            }
+            const listRect = list.getBoundingClientRect();
+            const btnRect = button.getBoundingClientRect();
+            if (btnRect.left < listRect.left) {
+                list.scrollLeft += btnRect.left - listRect.left;
+            } else if (btnRect.right > listRect.right) {
+                list.scrollLeft += btnRect.right - listRect.right;
+            }
+        } catch { /* ignore */ }
     }
 
     function moveStickerToFront(stickerPath) {
@@ -3523,6 +2832,61 @@ export function createLocalStickerController(options = {}) {
         persistStickerOrder(pack.dirPath, ordered);
     }
 
+    // 把贴纸移到分组末尾（与 moveStickerToFront 对称）
+    function moveStickerToBack(stickerPath) {
+        const pack = currentPack;
+        if (!pack?.dirPath || !Array.isArray(pack.stickers)) {
+            return;
+        }
+        const ordered = [
+            ...pack.stickers.map(sticker => sticker.path).filter(path => path !== stickerPath),
+            stickerPath
+        ];
+        const grid = _currentGrid;
+        if (grid instanceof HTMLElement) {
+            try {
+                const targetButton = grid.querySelector(`.qls-sticker[data-sticker-path="${CSS.escape(stickerPath)}"]`);
+                if (targetButton) {
+                    grid.appendChild(targetButton);
+                }
+            } catch { /* ignore */ }
+        }
+        persistStickerOrder(pack.dirPath, ordered);
+    }
+
+    // 批量"放到最后"：把选中的贴纸（按当前 DOM 顺序）整体移到网格末尾
+    function moveStickersToBack(paths) {
+        const pack = currentPack;
+        const list = Array.from(paths || []).filter(Boolean);
+        if (!pack?.dirPath || !Array.isArray(pack.stickers) || !list.length) {
+            return;
+        }
+        const listed = new Set(list);
+        let ordered = [];
+        const grid = _currentGrid;
+        if (grid instanceof HTMLElement) {
+            const gridButtons = Array.from(grid.querySelectorAll('.qls-sticker[data-sticker-path]'));
+            const selectedInDom = gridButtons
+                .map(button => button.dataset.stickerPath)
+                .filter(path => listed.has(path));
+            const movedSet = new Set(selectedInDom);
+            ordered = [
+                ...pack.stickers.map(sticker => sticker.path).filter(path => !movedSet.has(path)),
+                ...selectedInDom
+            ];
+            const selectedButtons = gridButtons.filter(button => listed.has(button.dataset.stickerPath));
+            for (const button of selectedButtons) {
+                grid.appendChild(button);
+            }
+        } else {
+            ordered = [
+                ...pack.stickers.map(sticker => sticker.path).filter(path => !listed.has(path)),
+                ...list
+            ];
+        }
+        persistStickerOrder(pack.dirPath, ordered);
+    }
+
     function openStickerFileDirectory(stickerPath) {
         if (!stickerPath) return;
         Promise.resolve(getBridge()?.openLocalStickerFileDirectory?.(stickerPath))
@@ -3570,8 +2934,9 @@ export function createLocalStickerController(options = {}) {
             });
     }
 
-    function openStickerRenameDialog(currentLabel, onConfirm, onCancel) {
+    function openStickerRenameDialog(currentLabel, onConfirm, onCancel, dialogTitle) {
         const layer = document.createElement('div');
+        layer.className = 'qls-dialog-layer qls-rename-layer';
         layer.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.4);display:grid;place-items:center;font:13px/1.4 "Microsoft YaHei UI","Microsoft YaHei",sans-serif;';
         const themeBg = 'var(--bg_top_light, var(--background-05, #ffffff))';
         const themeFg = 'var(--text-primary, var(--text-01, #1f2329))';
@@ -3579,10 +2944,14 @@ export function createLocalStickerController(options = {}) {
         const themeBorder = 'var(--border-level-1-color, rgba(127,127,127,.18))';
         const dialog = document.createElement('div');
         dialog.style.cssText = `width:min(360px,calc(100vw - 32px));padding:18px;box-sizing:border-box;border:1px solid ${themeBorder};border-radius:8px;background:${themeBg};color:${themeFg};box-shadow:0 14px 42px rgba(0,0,0,.24);`;
+        const isPackRename = dialogTitle === '修改分组名称(文件夹名称)';
+        const hint = isPackRename
+            ? '输入新名称，文件夹与分组名将同步更名'
+            : '留空将恢复为文件名';
         dialog.innerHTML = `
-            <div style="font-weight:600;margin-bottom:10px;">修改贴纸备注</div>
-            <div style="font-size:12px;color:${themeMuted};margin-bottom:6px;">留空将恢复为文件名</div>
-            <input type="text" data-role="input" placeholder="请输入备注名" style="width:100%;height:32px;padding:0 10px;box-sizing:border-box;border:1px solid ${themeBorder};border-radius:4px;background:transparent;color:inherit;font:inherit;outline:none;">
+            <div style="font-weight:600;margin-bottom:10px;">${dialogTitle || '修改贴纸备注'}</div>
+            <div style="font-size:12px;color:${themeMuted};margin-bottom:6px;">${hint}</div>
+            <input type="text" data-role="input" placeholder="${isPackRename ? '请输入新名称' : '请输入备注名'}" style="width:100%;height:32px;padding:0 10px;box-sizing:border-box;border:1px solid ${themeBorder};border-radius:4px;background:transparent;color:inherit;font:inherit;outline:none;">
             <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:16px;">
                 <button type="button" data-role="cancel" style="height:28px;padding:0 12px;border:1px solid ${themeBorder};border-radius:4px;background:transparent;color:inherit;cursor:pointer;">取消</button>
                 <button type="button" data-role="confirm" style="height:28px;padding:0 14px;border:0;border-radius:4px;background:var(--brand_theme, #12b7f5);color:#fff;cursor:pointer;font-weight:500;">确定</button>
@@ -3620,6 +2989,60 @@ export function createLocalStickerController(options = {}) {
                 onCancel?.();
             }
         });
+    }
+
+    // 打开"重命名分组"对话框：改名 = 重命名文件夹 + 更新 sticker.json label（同步磁盘）
+    function openPackRenameDialog() {
+        const pack = currentPack;
+        if (!pack?.dirPath || pack.recent === true) {
+            return;
+        }
+        const rename = getBridge()?.renameLocalStickerPack;
+        if (typeof rename !== 'function') {
+            setNotice('分组重命名接口不可用（桥接未初始化）', true);
+            return;
+        }
+        const oldDirPath = pack.dirPath;
+        const oldLabel = pack.label || '';
+        openStickerRenameDialog(
+            oldLabel,
+            label => {
+                const newLabel = String(label || '').trim();
+                if (!newLabel) {
+                    setNotice('分组名称不能为空', true);
+                    return;
+                }
+                Promise.resolve(rename(oldDirPath, newLabel, getAccountUin()))
+                    .then(result => {
+                        const ok = result?.ok === true;
+                        if (ok && !root.hidden && result?.store?.status === 'success') {
+                            store = result.store;
+                            storeConfigKey = getStoreConfigKey();
+                            const packs = Array.isArray(store?.stickerPacks) ? store.stickerPacks : [];
+                            const renamed = packs.find(p =>
+                                p.recent !== true && p.dirPath === result.dirPath
+                            );
+                            if (renamed) {
+                                renderStore(result.store, packIdentity(renamed));
+                            } else {
+                                renderStore(result.store, activePackKey);
+                            }
+                        }
+                        if (!ok && !root.hidden) {
+                            // 优先显示中文 detail（如"目标名称已存在"），没有再用 reason 兜底
+                            setNotice(result?.detail || result?.msg || result?.reason || '分组重命名失败', true);
+                        } else if (ok && !root.hidden) {
+                            setNotice('分组已重命名', false);
+                        }
+                    })
+                    .catch(error => {
+                        options.onError?.(error);
+                        setNotice('分组重命名异常：' + (error?.message || String(error)), true);
+                    });
+            },
+            undefined,
+            '修改分组名称(文件夹名称)'
+        );
     }
 
     // 弹出"移动到分组"选择对话框：列出除当前分组外的所有分组，点击即移动（支持单张/批量）
@@ -3727,18 +3150,24 @@ export function createLocalStickerController(options = {}) {
                     accountUin: getAccountUin()
                 }))
                     .then(result => {
-                        let updated = false;
-                        if (!root.hidden && result?.store?.status === 'success') {
-                            renderStore(result.store, activePackKey);
-                            updated = true;
+                        const newLabel = String(label || '').trim();
+                        const ok = result?.ok === true;
+                        if (!root.hidden && ok && result?.store?.status === 'success') {
+                            // 局部生效：只更新内存 store（供后续读取/索引），
+                            // 不整组重渲染（renderStore），避免大分组刷新空白/丢滚动位置
+                            store = result.store;
+                            storeConfigKey = getStoreConfigKey();
                         }
-                        if (!updated) {
-                            // 即使主刷新未生效，也强制重建索引（保证备注打字可以命中）
+                        if (ok) {
+                            // 成功才乐观更新：局部更新该贴纸按钮的 hover 提示（title/aria-label），
+                            // 鼠标移动查看备注立即生效
+                            updateStickerLabelInView(stickerPath, newLabel);
+                            // 重建关键词索引（备注打字快速命中立即生效）
                             rebuildStickerKeywordIndex();
                         }
-                        if (result?.ok !== true && !root.hidden) {
+                        if (!ok && !root.hidden) {
                             setNotice(result?.msg || result?.reason || '备注修改失败', true);
-                        } else if (result?.ok === true && !root.hidden) {
+                        } else if (ok && !root.hidden) {
                             setNotice('备注已更新', false);
                         }
                     })
@@ -3748,6 +3177,26 @@ export function createLocalStickerController(options = {}) {
                     });
             }
         );
+    }
+
+    // 局部更新单个贴纸按钮的备注提示（title / aria-label / data 属性），
+    // 不改动整个网格，配合 rebuildStickerKeywordIndex 实现"改完备注立即生效"
+    function updateStickerLabelInView(stickerPath, newLabel) {
+        if (!content || !stickerPath) {
+            return;
+        }
+        try {
+            const button = content.querySelector(`.qls-sticker[data-sticker-path="${CSS.escape(stickerPath)}"]`);
+            if (!button) {
+                return;
+            }
+            const fileName = String(stickerPath).split(/[\\/]/).pop() || stickerPath || '';
+            const hint = String(newLabel || '').trim() || fileName || '';
+            button.setAttribute('aria-label', hint);
+            button.dataset.stickerLabel = String(newLabel || '');
+            button.dataset.normalHint = hint;
+            button.title = hint;
+        } catch { /* ignore */ }
     }
 
     function deleteStickerFromMenu(stickerPath) {
@@ -3790,6 +3239,14 @@ export function createLocalStickerController(options = {}) {
 
         const header = createElement('header', 'qls-header');
         headerTitle = createElement('div', 'qls-title', '\u672c\u5730\u8d34\u7eb8');
+        headerTitle.title = '双击重命名分组';
+        headerTitle.addEventListener('dblclick', (event) => {
+            if (currentPack?.dirPath && currentPack.recent !== true) {
+                event.stopPropagation();
+                event.preventDefault();
+                openPackRenameDialog();
+            }
+        });
         header.append(headerTitle);
         content = createElement('div', 'qls-content qqnt-toolbox-scrollable');
         packBar = createElement('footer', 'qls-bar');
@@ -3965,150 +3422,13 @@ export function createLocalStickerController(options = {}) {
         return root;
     }
 
-    function normalizeImageSrcFromAnyUrl(rawSrc) {
-        try {
-            const src = String(rawSrc || '').trim();
-            if (!src) return null;
-            const lower = src.toLowerCase();
-            if (lower.startsWith('file:')) {
-                try {
-                    let decoded = decodeURIComponent(src.replace(/^file:[\\/]{2,}/i, ''));
-                    if (/^\/[a-zA-Z]:[\\/]/.test(decoded)) decoded = decoded.slice(1);
-                    return { imagePath: decoded, imageUrl: '', fileHint: '' };
-                } catch {
-                    return { imagePath: '', imageUrl: src, fileHint: '' };
-                }
-            }
-            if (lower.startsWith('data:')) {
-                return { imagePath: '', imageUrl: src, fileHint: '' };
-            }
-            if (/^[a-zA-Z]:[\\/]/.test(src) || lower.startsWith('/')) {
-                return { imagePath: src, imageUrl: '', fileHint: '' };
-            }
-            return { imagePath: '', imageUrl: src, fileHint: '' };
-        } catch (e) {
-            console.warn('[QQNT-Toolbox] normalizeImageSrcFromAnyUrl 异常:', e?.message || e);
-            return null;
-        }
-    }
-
-    function extractImageSourceFromElement(target) {
-        if (!(target instanceof Element)) return null;
-        let img = null;
-        let searchTarget = target;
-        // 遍历 Shadow DOM 和常规 DOM 查找图片元素
-        for (let depth = 0; depth < 3; depth++) {
-            if (searchTarget.tagName === 'IMG') {
-                img = searchTarget;
-                break;
-            }
-            img = searchTarget.querySelector?.('img');
-            if (img) break;
-            // 检查 Shadow Root
-            if (searchTarget.shadowRoot) {
-                img = searchTarget.shadowRoot.querySelector?.('img');
-                if (img) break;
-            }
-            const parent = searchTarget.parentElement;
-            if (!parent || parent === document.body) break;
-            searchTarget = parent;
-        }
-        if (!img || !(img instanceof HTMLImageElement)) {
-            // 也检查是否有 data-* 属性包含图片信息的元素
-            const dataEl = target.closest?.('[data-image-url], [data-local-path], [data-sticker-path], [src*="chat-image"]');
-            if (dataEl) {
-                const dataUrl = dataEl.getAttribute('data-image-url') || dataEl.getAttribute('data-local-path') || dataEl.getAttribute('data-sticker-path') || '';
-                if (dataUrl) {
-                    return normalizeImageSrcFromAnyUrl(dataUrl);
-                }
-            }
-            return null;
-        }
-        const getAttr = (name, el = img) => String(el.getAttribute(name) || el[name] || '').trim();
-        // 检查图片本身及父元素上的各种本地路径属性
-        const localPath = getAttr('data-local-path')
-            || getAttr('data-sticker-path')
-            || getAttr('data-url')
-            || getAttr('data-original')
-            || getAttr('data-src')
-            || getAttr('data-file-path')
-            || getAttr('data-path')
-            || getAttr('data-md5')
-            || getAttr('localpath', img.parentElement)
-            || getAttr('path', img.parentElement)
-            || getAttr('src-path', img.parentElement)
-            || getAttr('data-path', img.parentElement)
-            || getAttr('data-sticker-path', img.parentElement)
-            || getAttr('data-image-path', img.parentElement)
-            || getAttr('data-original', img.parentElement)
-            || getAttr('data-src', img.parentElement)
-            || getAttr('data-file-path', img.parentElement)
-            || getAttr('data-md5', img.parentElement);
-        if (localPath && !/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(localPath)) {
-            return { imagePath: localPath, imageUrl: '', fileHint: '' };
-        }
-        // data-path 也可能是 appimg:// 原图路径 → 直接解码当本地路径（原始属性不受 currentSrc 规范化影响）
-        if (/^appimg:\/\//i.test(localPath)) {
-            try {
-                const prefixIdx = localPath.indexOf('appimg://');
-                const raw = prefixIdx >= 0 ? localPath.slice(prefixIdx + 'appimg://'.length) : localPath;
-                const decoded = decodeURIComponent(raw);
-                const candidate = decoded.replace(/\//g, '\\');
-                if (/^[a-zA-Z]:\\/.test(candidate)) {
-                    return { imagePath: normalizeToOriginal(candidate), imageUrl: '', fileHint: '' };
-                }
-            } catch { /* ignore */ }
-        }
-        const src = String(img.getAttribute('src') || img.currentSrc || img.src || '').trim();
-        if (!src) return null;
-        if (/^file:[\\/]{2,}/i.test(src)) {
-            try {
-                let decoded = decodeURIComponent(src.replace(/^file:[\\/]{2,}/i, ''));
-                if (/^\/[a-zA-Z]:[\\/]/.test(decoded)) decoded = decoded.slice(1);
-                return { imagePath: decoded, imageUrl: '', fileHint: '' };
-            } catch {
-            }
-        }
-        // appimg://<urlencoded 本地路径> ：QQ 的图片内部协议，解码后就是磁盘路径。
-        // 用 indexOf+slice 精确去前缀（不能用 replace(/^appimg:\/\/+/i)，贪婪会吞掉
-        // "//M:" 里盘符冒号前的斜杠，剩 "M/..." 导致盘符正则失配）。
-        if (/^appimg:\/\//i.test(src)) {
-            try {
-                const prefixIdx = src.indexOf('appimg://');
-                const raw = prefixIdx >= 0 ? src.slice(prefixIdx + 'appimg://'.length) : src.replace(/^appimg:\/\//i, '');
-                const decoded = decodeURIComponent(raw);
-                const candidate = decoded.replace(/\//g, '\\');
-                dlog('info', '🔎 appimg 解析: raw=', String(raw).slice(0, 80), ' decoded=', String(decoded).slice(0, 80), ' matchDisk=', /^[a-zA-Z]:\\/.test(candidate));
-                if (/^[a-zA-Z]:\\/.test(candidate)) {
-                    return { imagePath: normalizeToOriginal(candidate), imageUrl: '', fileHint: '' };
-                }
-            } catch {
-            }
-        }
-        return { imagePath: '', imageUrl: src, fileHint: img.getAttribute('alt') || img.getAttribute('title') || '' };
-    }
-
-    // 把 QQ 消息图路径里的 Thumb 段归一化为 Ori（同一图片两个目录文件名一致，取原图）
-    function normalizeToOriginal(p) {
-        try {
-            const text = String(p || '');
-            if (!/^[a-zA-Z]:\\/.test(text)) return text;
-            const parts = text.split(/[\\/]/);
-            for (let i = 0; i < parts.length; i++) {
-                if (/^thumb$/i.test(parts[i])) {
-                    parts[i] = 'Ori';
-                    break;
-                }
-            }
-            return parts.join('\\');
-        } catch { return p; }
-    }
-
     function openAddToStickerDialog(srcInfo, imgEl = null) {
         if (!srcInfo) {
             setNotice('未识别图片来源', true);
             return;
         }
+        // 防止连点/多事件并发触发叠加多个弹层：打开前先清掉已存在的"添加到贴纸"弹窗
+        try { document.querySelectorAll?.('.qls-dialog-layer.qls-add-layer').forEach(el => el.remove()); } catch {}
         const packsFromStore = Array.isArray(store?.stickerPacks)
             ? store.stickerPacks.filter(p => !(p && p.recent))
             : (Array.isArray(store?.packs) ? store.packs.filter(p => !(p && p.recent)) : []);
@@ -4310,11 +3630,15 @@ export function createLocalStickerController(options = {}) {
     }
 
     let pendingAddToStickerAnchor = null;
+    // 持久备份：折叠消息等场景下右键锚点在用户点击菜单项前可能已被清理，兜底用这份备份
+    let lastAddToStickerAnchor = null;
     let pendingAddToStickerImgEl = null;
     let pendingAddToStickerObs = null;
     let pendingAddToStickerCleanupAt = 0;
     // 注入冷却：抑制"我们注入→MutationObserver→再注入"的自我触发风暴（曾导致右击卡死）
     let _menuInjectCooldownAt = 0;
+    // 本次右键是否已成功注入到 QQ 菜单里（用于"注入失败→改用独立浮层菜单"的兜底判定）
+    let _addToStickerInjectedOk = false;
     const ADD_TO_EMOJI_TEXT = '添加到表情';
     function walkAllRoots(root = document, result = []) {
         result.push(root);
@@ -4398,22 +3722,234 @@ export function createLocalStickerController(options = {}) {
         }
         return null;
     }
+    // 创建"我们注入的菜单项"（小图标 + 文字，与原生项风格一致）
+    function createInjectedMenuItem(kind, innerSvg, text, themeFg, inline = false) {
+        const el = document.createElement('div');
+        el.setAttribute('role', 'menuitem');
+        el.setAttribute('data-qlsb-item', kind);
+        el.style.cssText = `display:${inline ? 'inline-flex' : 'flex'};align-items:center;align-self:center;gap:6px;padding:6px 12px;margin:0;cursor:pointer;color:${themeFg};font-size:13px;line-height:1.4;font-weight:400;font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;white-space:nowrap;user-select:none;-webkit-user-select:none;${inline ? 'vertical-align:middle;' : ''}`;
+        const iconSpan = document.createElement('span');
+        iconSpan.setAttribute('aria-hidden', 'true');
+        iconSpan.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 16px;';
+        iconSpan.innerHTML = innerSvg;
+        const textSpan = document.createElement('span');
+        textSpan.textContent = text;
+        el.append(iconSpan, textSpan);
+        el.addEventListener('mouseenter', () => { try { el.style.background = 'var(--brand_theme, rgba(127,127,127,.10))'; } catch {} });
+        el.addEventListener('mouseleave', () => { try { el.style.background = ''; } catch {} });
+        // 折叠/React 菜单点击瞬间可能销毁容器 → pointerdown/mousedown/click 三连兜底
+        el.addEventListener('pointerdown', e => handleInjectedMenuItemPress(e, kind));
+        el.addEventListener('mousedown', e => handleInjectedMenuItemPress(e, kind));
+        el.addEventListener('click', e => handleInjectedMenuItemPress(e, kind));
+        return el;
+    }
+    // 菜单项动作统一分发（幂等：三连事件 + document 捕获层共用 600ms 去重）
+    let _menuActionFired = 0;
+    // 最近一次成功注入的菜单容器（点击后手动关闭菜单用）
+    let _injectedMenuEl = null;
+    function fireInjectedMenuAction(kind) {
+        if (kind === 'add-to-sticker' || kind === 'add-to-sticker-menu') {
+            openAddToStickerDialog(pendingAddToStickerAnchor || lastAddToStickerAnchor, pendingAddToStickerImgEl);
+        } else if (kind === 'msg-batch-select') {
+            fireMsgBatchSelect();
+        }
+    }
+    // 我们拦截了菜单项的点击（preventDefault+stopImmediatePropagation）→ QQ 不会自己关菜单。
+    // 必须手动关掉，否则菜单残留：批量工具条和 QQ 菜单重叠、"下一次右键"注入定位到旧菜单导致新菜单没选项。
+    // 做法：
+    //   1) 遍历所有根（含 shadow），清掉全部我们注入的菜单项/分隔线；
+    //   2) 从本次注入容器向上找【第一个菜单特征容器】整体移除（role=menu / UL / 类名含 menu 等，
+    //      不判 position，避免把页面其它 fixed 层误当菜单壳）；
+    //   3) 找不到特征容器时，直接移除注入容器本身。
+    function closeInjectedContextMenu(fromElement) {
+        try {
+            // 1) 全根清扫：document + 所有 shadow root 里我们注入的项全部删掉
+            const roots = (typeof walkAllRoots === 'function' ? walkAllRoots(document) : [document, document.documentElement]);
+            for (const root of roots) {
+                try { root.querySelectorAll?.('[data-qlsb-item], [data-qlsb-sep]').forEach(n => { try { n.remove(); } catch {} }); } catch {}
+            }
+            const isMenuShell = el => {
+                if (!(el instanceof Element)) return false;
+                try {
+                    const role = el.getAttribute?.('role') || '';
+                    const cls = typeof el.className === 'string' ? el.className : '';
+                    const tag = el.tagName || '';
+                    if (role === 'menu' || tag === 'UL' || tag === 'MENU') return true;
+                    // 类名特征：xxx-menu / context-menu / q-context-menu / menu-container 等
+                    if (/(?:^|[^a-z0-9])(?:ctx|context|q-ctx)?menu(?:[^a-z0-9]|$)/i.test(cls)) return true;
+                    if (/(?:^|[^a-z0-9])(popover|dropdown|ctx-menu)(?:[^a-z0-9]|$)/i.test(cls)) return true;
+                    return false;
+                } catch { return false; }
+            };
+            // 2) 从本次注入容器向上找第一个菜单特征容器移除（确定性，不再用 position 判据）
+            const target = (_injectedMenuEl && _injectedMenuEl.isConnected) ? _injectedMenuEl : null;
+            if (target && target !== document.body && target !== document.documentElement) {
+                let shell = target;
+                let guard = 0;
+                while (shell && shell !== document.body && shell !== document.documentElement && guard++ < 16) {
+                    if (isMenuShell(shell)) { shell.remove(); return; }
+                    shell = shell.parentElement;
+                }
+                target.remove();
+                return;
+            }
+            // 3) 兜底：从点击元素向上找菜单特征容器
+            if (fromElement instanceof Element) {
+                let cursor = fromElement.parentElement;
+                for (let i = 0; cursor && i < 24; i++, cursor = cursor.parentElement) {
+                    if (cursor === document.documentElement || cursor === document.body) break;
+                    if (isMenuShell(cursor)) { cursor.remove(); return; }
+                }
+            }
+        } catch { /* ignore */ }
+    }
+    // 菜单动作执行后，断开本次右键的注入观察与重试，防止 QQ 渲染把按钮重新塞回残留菜单
+    function disablePendingMenuReinjection() {
+        try {
+            window.clearTimeout(pendingAddToStickerCleanupAt);
+            if (pendingAddToStickerObs) {
+                try { pendingAddToStickerObs.disconnect(); } catch {}
+                pendingAddToStickerObs = null;
+            }
+        } catch { /* ignore */ }
+    }
+    function handleInjectedMenuItemPress(event, kind) {
+        try {
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            const now = Date.now();
+            if (now - _menuActionFired < 600) return; // pointerdown/mousedown/click 三连防重
+            _menuActionFired = now;
+            fireInjectedMenuAction(kind);
+            closeInjectedContextMenu(event.target);
+            disablePendingMenuReinjection();
+        } catch (err) {
+            dlog('error', '❌ 触发右键注入菜单项异常:', String(kind || ''), err?.message || err);
+            try { event.preventDefault(); event.stopPropagation(); event.stopImmediatePropagation(); } catch {}
+            if (!_menuActionFired) {
+                _menuActionFired = Date.now();
+                fireInjectedMenuAction(kind);
+                closeInjectedContextMenu(event.target);
+                disablePendingMenuReinjection();
+            }
+        }
+    }
+    // 右键"批量选图"：以被右键图片所在的消息容器进入批量模式
+    function fireMsgBatchSelect() {
+        try {
+            const cfg = getConfig();
+            if (cfg.msgBatchSelectEnabled === false) { showMsgToast('批量选图已关闭（设置里可开启）', true); return; }
+            const imgEl = pendingAddToStickerImgEl;
+            const container = imgEl instanceof Element ? findMsgImageContainer(imgEl) : null;
+            if (!container) { showMsgToast('当前区域没有可导出的消息图片', true); return; }
+            if (enterMsgImageBatch(container)) {
+                showMsgToast('已进入批量选图：框选或点选，复制 / Ctrl+C / 拖拽导出（ESC 或「退出」结束）', false);
+            }
+        } catch (e) { dlog('error', '❌ 右键"批量选图"触发异常:', e?.message || e); }
+    }
+
+    // 收集并定位"右键菜单原生文本项"：遍历所有根（含 shadow），按文本匹配 + 靠近右键点 + 容器正常大小筛选。
+    // 每项记录 { el(文本叶子), menu(该项所在最近的【正常大小】容器), text, dist }。
+    // 关键点：菜单容器一律取"该项向上第一个宽 10..600、高 10..1400 的祖先"——这样即使外层是
+    // 残留的"全窗口灰底壳"（660x720），也只会命中包裹该项的真实小菜单，注入不会落到屏幕外。
+    let _menuCollectCache = null; // { k: 右键点分桶, t: 时间, v: 完整结果 }：同一右键 350ms 内命中直接复用，避免注入重试时反复扫全树
+    function collectMenuTextItems(patterns, x, y, cap) {
+        const k = Math.round(x / 4) + ':' + Math.round(y / 4);
+        if (_menuCollectCache && _menuCollectCache.k === k && Date.now() - _menuCollectCache.t < 350) {
+            return _menuCollectCache.v.slice(0, cap || 30);
+        }
+        const out = [];
+        try {
+            const isMatch = t => (Array.isArray(patterns) ? patterns : [patterns]).some(p =>
+                typeof p === 'string' ? t.includes(p) : p.test(t)
+            );
+            const roots = (typeof walkAllRoots === 'function' ? walkAllRoots(document) : [document]);
+            const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+            const scan = (allowNonLeaf) => {
+                for (const root of roots) {
+                    const all = root.querySelectorAll?.('*');
+                    if (!all || !all.length) continue;
+                    for (const el of all) {
+                        if (!(el instanceof Element)) continue;
+                        if (el.children && el.children.length && !allowNonLeaf) continue; // 第一轮只要叶子文本
+                        const t = (el.textContent || '').trim();
+                        if (!t || t.length > 20) continue;
+                        if (!isMatch(t)) continue;
+                        // 向上的第一个"正常大小"祖先 = 该项所在菜单容器
+                        let anc = el.parentElement;
+                        let menuNode = null;
+                        for (let i = 0; anc && anc !== document.body && anc !== document.documentElement && i < 20; anc = anc.parentElement, i++) {
+                            const r = anc.getBoundingClientRect();
+                            if (r.width >= 10 && r.width <= 600 && r.height >= 10 && r.height <= 1400) { menuNode = anc; break; }
+                        }
+                        if (!menuNode) continue;
+                        const r = menuNode.getBoundingClientRect();
+                        if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue; // 视口外（隐藏/残留模板）
+                        if (r.width >= vw * 0.5 || r.height >= vh * 0.5) continue; // 视口级灰底壳
+                        const cx = r.left + r.width / 2;
+                        const cy = r.top + r.height / 2;
+                        const dist = Math.hypot(cx - x, cy - y);
+                        if (dist > 500) continue; // 离右键点太远（另一处残留）
+                        if (out.some(o => o.el === el)) continue;
+                        out.push({ el, menu: menuNode, text: t, dist });
+                        if (out.length >= 60) return;
+                    }
+                    if (out.length >= 60) return;
+                }
+            };
+            scan(false);              // 第一轮：叶子文本
+            if (!out.length) scan(true); // 第二轮兜底：带图标(icon+文本)的菜单项叶子可能不是文本 → 允许非叶子短文本
+        } catch { /* ignore */ }
+        out.sort((a, b) => a.dist - b.dist);
+        _menuCollectCache = { k, t: Date.now(), v: out };
+        return out.slice(0, cap || 30);
+    }
+
     function insertAddToStickerIntoMenu(anchorInfo, fallbackX, fallbackY) {
         try {
         dlog('log', 'insertAddToStickerIntoMenu 调用, anchorInfo:', { imagePath: anchorInfo?.imagePath, imageUrl: anchorInfo?.imageUrl });
-        // 第一步：找“添加到表情”菜单项（文本匹配），这个最稳，群/私聊不同版本都有
-        const addEmojiItem = findMenuItemByText([ADD_TO_EMOJI_TEXT, /添加.*表情/]);
-        dlog('info', '🔎 注入排查: 找到"添加到表情"=', !!addEmojiItem, ', 右键点=', Math.round(fallbackX), ',', Math.round(fallbackY));
-        let menuEl = null;
-        if (addEmojiItem) {
-            // 幂等注入：不在这里做"已有就跳过"——QQ 复用菜单容器/React 重渲染时，
-            // 旧的"已注入"判定会导致"明明注入了却不显示"（日志里一条注入记录都没有）。
-            // 改为每次强制重注入（先清旧项再插入，见下面"幂等清理"）。
-            menuEl = findMenuContainerFromItem(addEmojiItem) || addEmojiItem.parentElement;
+        // 1) 原生锚点采集（就近 + 正常大小容器，见 collectMenuTextItems）：
+        //    聊天显示区有"添加到表情/多选"；折叠消息/聊天记录只有"复制/另存为/转发"。
+        const addEmojiList = collectMenuTextItems([ADD_TO_EMOJI_TEXT, /添加.*表情/], fallbackX, fallbackY, 10);
+        const multiList = collectMenuTextItems([/多选/], fallbackX, fallbackY, 10);
+        const rawList = collectMenuTextItems([/复制/, /另存为/, /转发/], fallbackX, fallbackY, 20);
+        const addEmojiItem = addEmojiList[0] ? addEmojiList[0].el : null;
+        const multiItem = multiList[0] ? multiList[0].el : null;
+        // 折叠/记录菜单：优先插在最后一个原生项（转发 > 另存为 > 复制）下面
+        let rawEntry = rawList.find(r => r.text.indexOf('转发') >= 0);
+        if (!rawEntry) rawEntry = rawList.find(r => r.text.indexOf('另存为') >= 0);
+        if (!rawEntry) rawEntry = rawList[0] || null;
+        const rawItem = rawEntry ? rawEntry.el : null;
+        // 锚定"菜单项行"而非文本叶子：QQ 菜单项 = 行容器(图标+文本)。直接插在文本叶子后面会
+        // 变成"同一行内联"（跑到图标/文字右边）——必须先升到该菜单项所在的行容器再 after()。
+        const rowOf = el => {
+            try {
+                const row = el.closest?.('[role="menuitem"], [role="menuitemcheckbox"], [role="menuitemradio"], [class*="menu-item"], li');
+                return (row instanceof Element) ? row : ((el.parentElement instanceof Element) ? el.parentElement : el);
+            } catch { return el; }
+        };
+        const addEmojiAnchor = addEmojiList[0] ? rowOf(addEmojiList[0].el) : null;
+        const multiAnchor = multiList[0] ? rowOf(multiList[0].el) : null;
+        const rawAnchor = rawEntry ? rowOf(rawEntry.el) : null;
+        const anchorEntry = addEmojiList[0] || multiList[0] || rawEntry;
+        const nativeAnchor = addEmojiItem || multiItem || rawItem;
+        dlog('info', '🔎 注入排查: 找到"添加表情"=', !!addEmojiItem, ', "多选"=', !!multiItem, ', 原生锚点=', !!nativeAnchor, ', 右键点=', Math.round(fallbackX), ',', Math.round(fallbackY));
+        let menuEl = anchorEntry ? anchorEntry.menu : null;
+        if (menuEl) {
+            try {
+                const r = menuEl.getBoundingClientRect();
+                const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+                if ((vw && r.width >= vw * 0.5) || (vh && r.height >= vh * 0.5)) {
+                    dlog('info', '🔎 注入跳过：视口级容器（', Math.round(r.width), 'x', Math.round(r.height), '）— 非菜单');
+                    menuEl = null;
+                }
+            } catch { /* ignore */ }
         }
         if (!menuEl) {
-            // 第二步：fallback 找最近弹出的大容器（右键菜单没有"添加到表情"时，比如输入框菜单）。
-            // 注意：不再用永久标记判断（QQ 可能复用同一容器，永久标记会让"添加一次后选项消失"）。
+            // 兜底：找不到任何原生文本菜单项时，扫描最近弹出的大容器（视口内）
             const roots = walkAllRoots(document);
             let best = null;
             let bestScore = Infinity;
@@ -4423,9 +3959,15 @@ export function createLocalStickerController(options = {}) {
                 );
                 if (!all || !all.forEach) continue;
                 all.forEach(el => {
-                    if (el.querySelector?.('[data-qlsb-item="add-to-sticker"]')) { best = el; bestScore = 0; return; }
+                    if (el.querySelector?.('[data-qlsb-item]')) { best = el; bestScore = 0; return; }
                     const r = el.getBoundingClientRect();
                     if (r.width < 120 || r.width > 600 || r.height < 80 || r.height > 1600) return;
+                    // 视口外/残留模板（常被渲染在左上角等错误位置的隐藏菜单）一律不注入
+                    const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                    const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+                    if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) return;
+                    // 视口级容器（灰底壳/整窗壳）也不是菜单
+                    if (r.width >= vw * 0.5 || r.height >= vh * 0.5) return;
                     const cx = r.left + r.width / 2;
                     const cy = r.top + r.height / 2;
                     const dist = Math.hypot(cx - fallbackX, cy - fallbackY);
@@ -4437,70 +3979,732 @@ export function createLocalStickerController(options = {}) {
             }
             menuEl = best;
         }
-        dlog('info', '🔎 注入排查: menuEl 来源 =', addEmojiItem ? '添加到表情容器' : (menuEl ? 'fallback扫描' : '空'));
-        // 过滤死容器：0x0 或不在视口内的容器（菜单已关闭/被移除后的残留），注入进去无效
+        dlog('info', '🔎 注入排查: menuEl 来源 =', nativeAnchor ? '原生项锚定' : (menuEl ? 'fallback扫描' : '空'));
+        // 过滤死容器：0x0、不在视口内或仍在左上角模板残骸的容器（菜单已关闭/被移除后的残留），注入进去无效
         if (menuEl) {
             try {
                 const r = menuEl.getBoundingClientRect();
-                if (r.width < 10 || r.height < 10) {
+                const vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                const vh = window.innerHeight || document.documentElement.clientHeight || 0;
+                if (r.width < 10 || r.height < 10
+                    || r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) {
                     dlog('info', '🔎 注入跳过：容器不可见（宽', Math.round(r.width), 'x高', Math.round(r.height), '）');
                     return false;
                 }
             } catch { /* 忽略 */ }
         }
         if (!menuEl) { dlog('info', '未找到右键菜单容器'); return false; }
-        // 幂等清理：先移除当前容器里残留的旧项/旧分隔线，确保每次注入都干净、位置正确
+        // 幂等清理：先移除当前容器里我们自己注入的旧项/旧分隔线，确保每次注入都干净、位置正确
         if (menuEl.querySelectorAll) {
-            menuEl.querySelectorAll?.('[data-qlsb-item="add-to-sticker"], [data-qlsb-sep]').forEach(n => { try { n.remove(); } catch {} });
+            menuEl.querySelectorAll?.('[data-qlsb-item], [data-qlsb-sep]').forEach(n => { try { n.remove(); } catch {} });
         }
-        dlog('info', '🔎 注入排查: 容器已确定, 类名=', String((menuEl.className || menuEl.tagName || '').slice(0, 60)), ', 尺寸=', Math.round(menuEl.getBoundingClientRect().width), 'x', Math.round(menuEl.getBoundingClientRect().height));
-        const themeBg = 'var(--bg_top_light, var(--background-05, #ffffff))';
+        dlog('info', '🔎 注入排查: 容器已确定, 尺寸=', Math.round(menuEl.getBoundingClientRect().width), 'x', Math.round(menuEl.getBoundingClientRect().height));
         const themeFg = 'var(--text-primary, var(--text-01, #1f2329))';
         const themeBorder = 'var(--border-level-1-color, rgba(127,127,127,.18))';
         const divider = document.createElement('div');
         divider.setAttribute('role', 'separator');
         divider.setAttribute('data-qlsb-sep', '1');
         divider.style.cssText = `height:1px;margin:4px 8px;background:${themeBorder};`;
-        const btn = document.createElement('div');
-        btn.setAttribute('role', 'menuitem');
-        btn.setAttribute('data-qlsb-item', 'add-to-sticker');
-        // 与原生菜单项一致：小图标 + 文字，图标固定宽度让文字对齐，padding 紧凑
-        btn.style.cssText = `display:flex;align-items:center;gap:6px;padding:7px 12px;margin:0;cursor:pointer;color:${themeFg};font-size:13px;line-height:1.4;font-weight:400;font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;white-space:nowrap;user-select:none;-webkit-user-select:none;`;
-        const iconSpan = document.createElement('span');
-        iconSpan.setAttribute('aria-hidden', 'true');
-        iconSpan.style.cssText = 'display:inline-flex;align-items:center;justify-content:center;width:16px;height:16px;flex:0 0 16px;';
-        iconSpan.innerHTML = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>`;
-        const textSpan = document.createElement('span');
-        textSpan.textContent = '添加到贴纸';
-        btn.append(iconSpan, textSpan);
-        btn.addEventListener('mouseenter', () => { try { btn.style.background = 'var(--brand_theme, rgba(127,127,127,.10))'; } catch {} });
-        btn.addEventListener('mouseleave', () => { try { btn.style.background = ''; } catch {} });
-        btn.addEventListener('click', e => {
-            e.preventDefault();
-            e.stopPropagation();
-            e.stopImmediatePropagation();
-            const captured = pendingAddToStickerAnchor || anchorInfo;
-            // 不能 menuEl.remove()：那是删除整个右键菜单容器（QQ 复用实例），
-            // 会导致"添加一次后，下次右键容器已被移除 → 选项消失"。
-            // 只清理我们自己注入的项即可。
-            try { menuEl.querySelectorAll?.('[data-qlsb-item="add-to-sticker"], [data-qlsb-sep]').forEach(n => n.remove()); } catch {}
-            openAddToStickerDialog(captured, pendingAddToStickerImgEl);
-        });
-        // 注入位置：固定放在菜单容器末尾（"添加到表情"下方），避免选项只在右侧、
-        // 鼠标悬停到"添加到贴纸"时事件穿透命中父级"添加到表情" → 双向添加（会占用收藏表情上限）。
-        menuEl.append(divider, btn);
-        dlog('info', '✅ "添加到贴纸"菜单项已注入（追加到容器末尾下方）');
+        const cfg = getConfig();
+        const btnSticker = createInjectedMenuItem('add-to-sticker',
+            `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg>`,
+            '添加到贴纸', themeFg);
+        const btnBatch = createInjectedMenuItem('msg-batch-select',
+            `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 12h8M12 8v8"/></svg>`,
+            '批量选图', themeFg);
+        if (cfg.msgBatchSelectEnabled === false) { btnBatch.style.display = 'none'; }
+        // 位置：
+        //   聊天显示区（有"添加到表情/多选"）→ 按你定的版式同行动态：
+        //      多选    批量选图
+        //      添加到表情 添加到贴纸
+        //   折叠消息/聊天记录（只有 复制/另存为/转发）→ 已经在上游 isRecordImg 分支走浮层，
+        //   不会走到这里；此处一律只做"显示区行内注入"（杜绝"跑到菜单底部"的不稳定布局）。
+        let inserted = false;
+        try {
+            {
+                // 聊天显示区：直接插在"文本叶子"后面 → 与原生项同一行、紧跟其右侧。
+                // 使用 inline-flex 确保即使原生行容器不是 flex 也能保持同行。
+                const addEmojiText = (addEmojiList[0] && addEmojiList[0].el) || null;
+                const multiText = (multiList[0] && multiList[0].el) || null;
+                let inlineOk = false;
+                if (addEmojiText) {
+                    btnSticker.style.display = 'inline-flex';
+                    btnSticker.style.verticalAlign = 'middle';
+                    addEmojiText.after(btnSticker);
+                    inlineOk = inlineOk || !!btnSticker.isConnected;
+                }
+                if (multiText) {
+                    if (cfg.msgBatchSelectEnabled !== false) {
+                        btnBatch.style.display = 'inline-flex';
+                        btnBatch.style.verticalAlign = 'middle';
+                    }
+                    multiText.after(btnBatch);
+                    inlineOk = inlineOk || !!btnBatch.isConnected;
+                } else if (addEmojiText) {
+                    // 没有"多选"项时：批量选图堆在"添加到贴纸"之后
+                    if (cfg.msgBatchSelectEnabled !== false) {
+                        btnBatch.style.display = 'inline-flex';
+                        btnBatch.style.verticalAlign = 'middle';
+                    }
+                    btnSticker.after(btnBatch);
+                    inlineOk = inlineOk || !!btnBatch.isConnected;
+                }
+                inserted = inlineOk;
+                if (!inserted) {
+                    // 显示区必须行内注入：行内锚点还没渲染出来（React 延迟/缓存失效）时
+                    // 绝不追加到底部（否则会出现"在下面"的不稳定布局）——返回失败，
+                    // 让后续重试继续等锚点；最终仍失败则交给 450ms 的独立浮层兜底。
+                    dlog('info', '🔎 注入跳过：显示区行内锚点未就绪，等待重试');
+                    return false;
+                }
+            }
+        } catch (e) { dlog('error', '❌ 注入位置异常:', e?.message || e); }
+        if (!inserted) {
+            dlog('info', '🔎 注入失败：位置未落地，走浮层兜底');
+            return false;
+        }
+        dlog('info', '✅ 右键菜单注入完成（添加贴纸=', !!btnSticker.isConnected, ', 批量选图=', !!btnBatch.isConnected, '）');
+        _addToStickerInjectedOk = true;
+        _injectedMenuEl = menuEl;
         return true;
         } catch (e) {
-            dlog('error', '❌ 插入"添加到贴纸"菜单项异常:', e?.message || e);
+            dlog('error', '❌ 插入"添加到贴纸/批量选图"菜单项异常:', e?.message || e);
             return false;
         }
     }
+    // === 折叠消息右键菜单防"点击无反应" ===
+    // 折叠消息里的右键菜单是 React 动态渲染的：点击菜单项瞬间容器可能被销毁，
+    // 只靠菜单项自身的事件监听，在部分版本会"点了没反应/菜单立即消失"。
+    // 这里再加一层 document 捕获级拦截：只要 pointerdown/mousedown/click 落在
+    // 我们注入的菜单项上，就在任何 React 清理逻辑之前立即执行对应动作。
+    function handleAddToStickerMenuCapture(event) {
+        try {
+            const target = event.target instanceof Element ? event.target : null;
+            if (!target) return;
+            const item = target.closest?.('[data-qlsb-item]');
+            if (!item) return;
+            const kind = item.getAttribute?.('data-qlsb-item') || '';
+            if (kind !== 'add-to-sticker' && kind !== 'msg-batch-select') return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.stopImmediatePropagation();
+            const now = Date.now();
+            if (now - _menuActionFired < 600) return; // pointerdown/mousedown/click 三连防重
+            _menuActionFired = now;
+            fireInjectedMenuAction(kind);
+            closeInjectedContextMenu(item);
+            disablePendingMenuReinjection();
+        } catch { /* ignore */ }
+    }
     let _lastRightClickImgTarget = null;
     let _lastRightClickImgTime = 0;
+    // ==================== 聊天消息图片 鼠标框选批量导出 ====================
+    // 在聊天记录 / 折叠消息窗口里，按住鼠标左键拖动圈选图片 → 选中高亮；
+    // 底部工具条 复制(N) 或直接拖拽任一选中图片 = 整组原图导出；Ctrl+C 也可复制。
+    // 开关：config.msgBatchSelectEnabled (默认 true)。
+    let _msgBatch = null;  // { entries:[{img,path}], selected:Set, bar, countEl, copyBtn, allBtn, dragCb, keyCb, clickCb, downCb, moveCb, upCb }
+    let _msgBoxSelect = null; // { down:bool, active:bool, startX,startY, boxEl, container }
+    // 全局 toast（聊天窗口里贴纸面板可能未打开，setNotice 依赖面板 header → 改用独立提示条）
+    let _msgToastEl = null;
+    let _msgToastTimer = 0;
+    function showMsgToast(message, isError = false) {
+        try {
+            if (!_msgToastEl || !_msgToastEl.isConnected) {
+                _msgToastEl = document.createElement('div');
+                _msgToastEl.style.cssText = 'position:fixed;z-index:2147483646;left:50%;top:16px;transform:translateX(-50%);background:' + (isError ? 'rgba(214,69,69,.95)' : 'rgba(0,0,0,.82)') + ';color:#fff;border-radius:8px;padding:8px 16px;font:13px/1.5 "Microsoft YaHei UI","Microsoft YaHei",sans-serif;box-shadow:0 4px 14px rgba(0,0,0,.3);pointer-events:none;transition:opacity .25s;user-select:none;';
+                document.body.appendChild(_msgToastEl);
+            }
+            _msgToastEl.textContent = message;
+            _msgToastEl.style.background = isError ? 'rgba(214,69,69,.95)' : 'rgba(0,0,0,.82)';
+            _msgToastEl.style.opacity = '1';
+            window.clearTimeout(_msgToastTimer);
+            _msgToastTimer = window.setTimeout(() => { try { _msgToastEl.style.opacity = '0'; } catch {} }, isError ? 4200 : 2400);
+        } catch { /* ignore */ }
+    }
+    // 从元素向上找"消息容器"（包含 ≥2 张可解析图片的最近滚动祖先）
+    function findMsgImageContainer(el) {
+        let cursor = el instanceof Element ? el.parentElement : null;
+        let container = null;
+        let bestValid = 0;
+        for (let depth = 0; cursor && depth < 12; depth++, cursor = cursor.parentElement) {
+            const list = Array.from(cursor.querySelectorAll?.('img') || []).filter(i => {
+                try {
+                    if (!(i instanceof HTMLImageElement)) return false;
+                    const src = String(i.getAttribute('src') || i.currentSrc || i.src || '');
+                    const isDataOrBlocked = /^(data:|blob:|app:\/\/|https?:|javascript:|file:)/i.test(src);
+                    if (isDataOrBlocked && !/^appimg:\/\//i.test(src)) return false;
+                    const info2 = extractImageSourceFromElement(i);
+                    return !!(info2 && (info2.imagePath || info2.imageUrl));
+                } catch { return false; }
+            });
+            if (list.length > bestValid) { bestValid = list.length; container = cursor; }
+            if (bestValid >= 4) break;
+            if (cursor.scrollHeight > cursor.clientHeight + 40) break;
+            if (cursor === document.body || cursor === document.documentElement) break;
+        }
+        return container;
+    }
+    function collectMsgImgEntries(container) {
+        const entries = Array.from(container?.querySelectorAll?.('img') || []).map(img => {
+            try {
+                const info = extractImageSourceFromElement(img);
+                let path = (info && info.imagePath) ? info.imagePath : '';
+                if (path) path = String(path).trim();
+                if (path && /Thumb[\\/]/.test(path)) path = normalizeToOriginal(path);
+                return { img, path, url: resolveImageOriginalUrlHint(img) };
+            } catch { return null; }
+        }).filter(Boolean);
+        const seen = new Set();
+        const uniq = [];
+        for (const e of entries) {
+            if (uniq.length >= 200) break;
+            if (!e.path || seen.has(e.path)) continue;
+            seen.add(e.path);
+            uniq.push(e);
+        }
+        return uniq;
+    }
+    // 从消息图元素上尽力取"原图的远程 URL"（原图未下载时用于自动补下）
+    function resolveImageOriginalUrlHint(el) {
+        try {
+            if (!(el instanceof Element)) return '';
+            const pick = v => {
+                const s = String(v || '').trim();
+                if (/^https?:\/\//i.test(s)) return s;
+                if (/^appimg:\/\//i.test(s)) return s; // appimg:// 交给主进程转 https 下载
+                return '';
+            };
+            if (el.tagName?.toLowerCase?.() === 'msg-img') {
+                const data = el.getAttribute('data');
+                if (data) {
+                    try {
+                        const o = JSON.parse(data);
+                        for (const k of ['picUrl', 'originalUrl', 'originalPath', 'bigUrl', 'url', 'thumbUrl']) {
+                            const hit = pick(o?.[k]);
+                            if (hit) return hit;
+                        }
+                    } catch { /* ignore */ }
+                }
+            }
+            for (const k of ['data-original-url', 'data-original', 'data-pic-url', 'data-url', 'data-src', 'src', 'currentSrc']) {
+                const hit = pick(el.getAttribute(k) || el[k]);
+                if (hit) return hit;
+            }
+            const parent = el.parentElement;
+            if (parent) {
+                for (const k of ['data-original-url', 'data-pic-url', 'data-image-url']) {
+                    const hit = pick(parent.getAttribute(k));
+                    if (hit) return hit;
+                }
+            }
+        } catch { /* ignore */ }
+        return '';
+    }
+    // ⚠️【自动下载原图】判定不可行（2026-08-29）——已全局禁用，代码保留（按启用态写）以便日后可恢复。
+// 不可行的原因（实测证据）：
+//   1. QQ 消息图的加载走自研 appimg:// 协议/内部网络层，不过 Chromium webRequest →
+//      "原图下载请求"在渲染网络栈一条都捕获不到（webRequest 挂 default + 所有 webContents session，0 条）；
+//   2. 消息元素上拿不到远程原图 URL（右键解析 imageUrl=无；msg-img data 无 picUrl/originalUrl/url 字段）；
+//      appimg:// 转 https 直连全部超时挂起（2.5s 内无响应），无法仿写 QQ 的请求；
+//   3. 不存在可通过 DOM 触发的"自动下载原图"入口：双击可触发是因为 QQ 原生查看器内部
+//      才持有原图下载通道，DOM 无法模拟；目录监视也只能看到落盘、无法触发下载。
+//   4. 同理，聊天记录/折叠消息的原生右键菜单渲染在独立窗口层，渲染进程读不到它的尺寸/位置，
+//      浮层只能按点击点估算间距，且 QQ 菜单会随点击位置左右自适应翻侧 → 出现时左时右/空白/重叠。
+// 结论：沿用"手动双击打开 → QQ 自行缓存原图 → 右键批量复制/拖拽导出"。
+// 若日后 QQ 暴露可用的原图协议/接口，把本开关改回 false 即可重新启用。
+const ORIG_AUTO_DOWNLOAD_DISABLED = true;
+    // ============ 消息原图"展开即自动确认/下载"（已禁用，见 ORIG_AUTO_DOWNLOAD_DISABLED 说明） ============
+    // 触发：折叠消息 / 聊天记录图片插入 DOM 的瞬间（而不是等右键/复制才下载）；
+    // 逻辑：批量 stat 本地已有原图 → 列出待下载队列 → 串行下载并 toast 进度 → 结束汇总。
+    // 已确认过的路径 5 分钟内不重复检查（滚动/重复展开不会反复下载）。开关 ensureOriginalOnCopy（默认开）。
+    const _origCheckState = {
+        paths: new Map(),      // path → { exists:bool, checkedAt:number }
+        running: false,
+        toastSeq: 0
+    };
+    async function runMessageOriginalsAutoCheck(entries) {
+        try {
+            if (ORIG_AUTO_DOWNLOAD_DISABLED) return; // 已禁用（原因见 ORIG_AUTO_DOWNLOAD_DISABLED 注释）
+            const cfg = getConfig();
+            if (cfg.ensureOriginalOnCopy === false) return;
+            const bridge = getBridge();
+            if (typeof bridge?.checkImageOriginalsExist !== 'function'
+                || typeof bridge?.ensureImageOriginal !== 'function') return;
+            if (_origCheckState.running) return; // 上一轮进行中，等结束再扫新批次
+            if (!entries || !entries.length) return;
+            _origCheckState.running = true;
+            const fresh = [];
+            for (const e of entries) {
+                if (!e || !e.path) continue;
+                const st = _origCheckState.paths.get(e.path);
+                if (st && Date.now() - st.checkedAt < 5 * 60 * 1000) continue; // 5 分钟内已确认
+                fresh.push(e);
+            }
+            if (!fresh.length) { _origCheckState.running = false; return; }
+            // 监视这些图片所在的原图目录：QQ 自行下载（如双击查看）落盘时立即可见（诊断用）
+            try {
+                const watchBridge = getBridge();
+                if (typeof watchBridge?.watchImageDir === 'function') {
+                    for (const e of fresh) {
+                        const dir = String(e.path || '').replace(/[^\\/]+$/, '');
+                        if (/Ori[\\/]$/i.test(dir)) watchBridge.watchImageDir({ dir });
+                    }
+                }
+            } catch { /* ignore */ }
+            // 1) 先批量确认：本地已有哪些原图（纯本地 stat，快）
+            const existsRes = await Promise.race([
+                bridge.checkImageOriginalsExist(fresh.map(e => e.path)).catch(() => null),
+                new Promise(res => setTimeout(() => res(null), 2500))
+            ]);
+            const existsMap = (existsRes && existsRes.ok && existsRes.exists) ? existsRes.exists : {};
+            let have = 0, noUrl = 0;
+            const queue = [];
+            for (const e of fresh) {
+                const exists = !!existsMap[e.path];
+                _origCheckState.paths.set(e.path, { exists, checkedAt: Date.now() });
+                if (exists) { have++; continue; }
+                if (e.url) queue.push(e); else noUrl++;
+            }
+            if (!queue.length) {
+                _origCheckState.running = false;
+                dlog('info', `🔎 原图确认: 共${fresh.length} 已有${have} 缺${fresh.length - have} 无源${noUrl}（无需下载）`);
+                return;
+            }
+            dlog('info', `🔎 原图确认: 共${fresh.length} 已有${have} 待下载${queue.length} 无源${noUrl}`);
+            // URL 采样：把真正要下载的远程地址写进日志，用于分析"为什么连不上"
+            for (let si = 0; si < Math.min(2, queue.length); si++) {
+                dlog('info', '🔎 待下载URL采样:', String(queue[si].url).slice(0, 180), '→', String(queue[si].path).split(/[\\/]/).pop());
+            }
+            showMsgToast(`正在补齐原图… 总 ${fresh.length} 张 · 已有 ${have} · 待下载 ${queue.length}`, false);
+            const seq = ++_origCheckState.toastSeq;
+            let okCount = 0, failCount = 0, failLog = [];
+            // 2) 串行队列下载，直到所有缺原图的都处理完（每张 ≤2.5s 超时）
+            for (let qi = 0; qi < queue.length; qi++) {
+                const e = queue[qi];
+                const r = await Promise.race([
+                    bridge.ensureImageOriginal({ path: e.path, url: e.url }).catch(() => ({ ok: false })),
+                    new Promise(res => setTimeout(() => res({ ok: false, timeout: true }), 2500))
+                ]);
+                if (r && r.ok) okCount++;
+                else {
+                    failCount++;
+                    if (failLog.length < 3) {
+                        const name = String(e.path).split(/[\\/]/).pop();
+                        failLog.push(`${name} ${r?.reason || 'unknown'}${r?.detail ? ' (' + String(r.detail).slice(0, 70) + ')' : ''}`);
+                    }
+                }
+                _origCheckState.paths.set(e.path, { exists: !!(r && r.ok), checkedAt: Date.now() });
+                if (seq === _origCheckState.toastSeq) {
+                    showMsgToast(`原图确认 ${qi + 1}/${queue.length}（成功 ${okCount}）…`, false);
+                }
+            }
+            dlog('info', `🔎 原图确认: 待下载${queue.length} 成功${okCount} 失败${failCount}` + (failLog.length ? ' 失败示例: ' + failLog.join(' | ') : ''));
+            // 失败时拉取主进程的"图片网络请求捕获"，把 QQ 最近的图请求写入日志，
+            // 用于照抄 QQ 真实的原图下载 URL/域名
+            if (failCount > 0) {
+                try {
+                    const capBridge = getBridge();
+                    const cap = await Promise.race([
+                        capBridge.getNetCapture().catch(() => null),
+                        new Promise(res => setTimeout(() => res(null), 1500))
+                    ]);
+                    if (cap && cap.ok && cap.items && cap.items.length) {
+                        const samples = cap.items.slice(-8).map(i =>
+                            `${i.type}${i.status ? ' [' + i.status + ']' : (i.error ? ' <' + i.error + '>' : '')} ${i.url}`
+                        );
+                        dlog('info', '🔎 网络捕获采样(QQ 最近图请求):\n' + samples.join('\n'));
+                    }
+                } catch { /* ignore */ }
+            }
+            if (seq !== _origCheckState.toastSeq) { _origCheckState.running = false; return; }
+            _origCheckState.running = false;
+            const tail = failCount ? `，失败 ${failCount}（走缩略图兜底）` : '';
+            showMsgToast(`原图确认完成：总 ${fresh.length} 张（已有 ${have} · 下载成功 ${okCount}${tail}）`, failCount > 0);
+        } catch (e) {
+            _origCheckState.running = false;
+            dlog('error', '❌ 自动原图检查异常:', e?.message || e);
+        }
+    }
+    // 复制/导出前的兜底确认（主体已由"展开即自动检查"覆盖）：只处理从未检查过的路径，
+    // 一次快速 stat + 对缺失且带 url 的补下（带超时）。本地已确认的路径直接跳过 → 复制不再被拖慢。
+    async function ensureBatchOriginalFiles(entries) {
+        try {
+            if (ORIG_AUTO_DOWNLOAD_DISABLED) return; // 已禁用（原因见 ORIG_AUTO_DOWNLOAD_DISABLED 注释）
+            const cfg = getConfig();
+            if (cfg.ensureOriginalOnCopy === false) return;
+            const bridge = getBridge();
+            if (typeof bridge?.checkImageOriginalsExist !== 'function'
+                || typeof bridge?.ensureImageOriginal !== 'function') return;
+            const fresh = (entries || []).filter(e => e && e.path && !_origCheckState.paths.has(e.path));
+            if (!fresh.length) return; // 自动检查已覆盖，直接复制
+            const existsRes = await Promise.race([
+                bridge.checkImageOriginalsExist(fresh.map(e => e.path)).catch(() => null),
+                new Promise(res => setTimeout(() => res(null), 2000))
+            ]);
+            const existsMap = (existsRes && existsRes.ok && existsRes.exists) ? existsRes.exists : {};
+            const tasks = [];
+            for (const e of fresh) {
+                const exists = !!existsMap[e.path];
+                if (exists) continue;
+                if (!e.url) continue;
+                tasks.push(Promise.race([
+                    bridge.ensureImageOriginal({ path: e.path, url: e.url }).catch(() => ({ ok: false })),
+                    new Promise(res => setTimeout(() => res({ ok: false, timeout: true }), 2000))
+                ]));
+            }
+            if (tasks.length) await Promise.allSettled(tasks);
+            for (const e of fresh) {
+                if (_origCheckState.paths.has(e.path)) continue;
+                _origCheckState.paths.set(e.path, { exists: !!existsMap[e.path], checkedAt: Date.now() });
+            }
+        } catch { /* ignore */ }
+    }
+    // === 批量模式保活 ===
+    // QQ 在鼠标悬停/滚动时可能重渲染消息区并替换 <img> 节点：贴在内联样式上的选中 outline
+    // 会直接丢失，视觉上就是"点了批量选图，框框鼠标移过去就没了"。
+    // 用 MutationObserver 监听消息容器，DOM 变化后按路径重新收集图片引用并重涂选中高亮，
+    // 保证批量界面常驻；批量模式仍只由 ESC / 「退出」按钮 / 复制或拖拽完成 退出。
+    let _msgBatchKeepAliveTimer = 0;
+    let _msgBatchKeepAliveObs = null;
+    function scheduleMsgBatchKeepAlive() {
+        if (!_msgBatch) return;
+        window.clearTimeout(_msgBatchKeepAliveTimer);
+        _msgBatchKeepAliveTimer = window.setTimeout(() => {
+            try {
+                if (!_msgBatch || !_msgBatch.container?.isConnected) return;
+                const fresh = collectMsgImgEntries(_msgBatch.container);
+                if (!fresh.length) return;
+                // 旧节点清 outline，避免残留高亮
+                for (const e of _msgBatch.entries) {
+                    try { e.img.style.outline = ''; e.img.style.outlineOffset = ''; } catch {}
+                }
+                _msgBatch.entries = fresh;
+                // 按路径恢复选中高亮（选中集合以 path 为准）
+                const sel = _msgBatch.selected;
+                for (const e of fresh) {
+                    const on = sel.has(e.path);
+                    e.img.style.outline = on ? 'var(--brand_theme, #3d9bff)' : '';
+                    e.img.style.outlineOffset = on ? '2px' : '';
+                }
+                updateMsgBatchBar();
+            } catch { /* ignore */ }
+        }, 160);
+    }
+    function startMsgBatchKeepAlive() {
+        stopMsgBatchKeepAlive();
+        try {
+            if (!_msgBatch?.container?.isConnected) return;
+            _msgBatchKeepAliveObs = new MutationObserver(scheduleMsgBatchKeepAlive);
+            _msgBatchKeepAliveObs.observe(_msgBatch.container, { childList: true, subtree: true });
+        } catch { /* ignore */ }
+    }
+    function stopMsgBatchKeepAlive() {
+        window.clearTimeout(_msgBatchKeepAliveTimer);
+        if (_msgBatchKeepAliveObs) {
+            try { _msgBatchKeepAliveObs.disconnect(); } catch {}
+            _msgBatchKeepAliveObs = null;
+        }
+    }
+    function exitMsgImageBatch() {
+        stopMsgBatchKeepAlive();
+        const s = _msgBatch;
+        _msgBatch = null;
+        if (_msgBoxSelect) {
+            try { if (_msgBoxSelect.boxEl?.parentNode) _msgBoxSelect.boxEl.remove(); } catch {}
+            _msgBoxSelect = null;
+        }
+        if (!s) return;
+        try { if (s.dragCb) document.removeEventListener('dragstart', s.dragCb, true); } catch {}
+        try { if (s.keyCb) document.removeEventListener('keydown', s.keyCb, true); } catch {}
+        try { if (s.clickCb) document.removeEventListener('click', s.clickCb, true); } catch {}
+        try { if (s.downCb) document.removeEventListener('mousedown', s.downCb, true); } catch {}
+        try { if (s.moveCb) document.removeEventListener('mousemove', s.moveCb, true); } catch {}
+        try { if (s.upCb) document.removeEventListener('mouseup', s.upCb, true); } catch {}
+        for (const e of s.entries) {
+            try { e.img.style.outline = ''; e.img.style.outlineOffset = ''; } catch {}
+        }
+        if (s.bar && s.bar.parentNode) { try { s.bar.remove(); } catch {} }
+    }
+    function updateMsgBatchBar() {
+        const s = _msgBatch;
+        if (!s || !s.bar) return;
+        const n = s.selected.size;
+        s.countEl.textContent = n ? `已选 ${n} 张` : '未选中';
+        s.copyBtn.textContent = n ? `复制(${n})` : '复制';
+        s.copyBtn.style.opacity = n ? '1' : '.5';
+        s.allBtn.textContent = s.selected.size === s.entries.length ? '取消全选' : '全选';
+    }
+    function setMsgEntrySelected(entry, on) {
+        if (!_msgBatch) return;
+        if (on) _msgBatch.selected.add(entry.path);
+        else _msgBatch.selected.delete(entry.path);
+        entry.img.style.outline = on ? 'var(--brand_theme, #3d9bff)' : '';
+        entry.img.style.outlineOffset = on ? '2px' : '';
+    }
+    // 画选择框并实时选中相交图片（用容器内相对坐标计算更贴近视觉，这里直接用 fixed 覆盖选区）
+    function updateMsgBoxSelection(sel) {
+        if (!_msgBatch || !_msgBoxSelect) return;
+        const box = _msgBoxSelect.boxEl;
+        if (box) {
+            const left = Math.min(sel.startX, sel.curX);
+            const top = Math.min(sel.startY, sel.curY);
+            box.style.left = left + 'px';
+            box.style.top = top + 'px';
+            box.style.width = Math.abs(sel.curX - sel.startX) + 'px';
+            box.style.height = Math.abs(sel.curY - sel.startY) + 'px';
+        }
+        const rect = {
+            left: Math.min(sel.startX, sel.curX),
+            top: Math.min(sel.startY, sel.curY),
+            right: Math.max(sel.startX, sel.curX),
+            bottom: Math.max(sel.startY, sel.curY)
+        };
+        for (const e of _msgBatch.entries) {
+            try {
+                const r = e.img.getBoundingClientRect();
+                if (!r.width || !r.height) continue;
+                const hit = r.left < rect.right && r.right > rect.left && r.top < rect.bottom && r.bottom > rect.top;
+                setMsgEntrySelected(e, hit);
+            } catch { /* ignore */ }
+        }
+        updateMsgBatchBar();
+    }
+    function startMsgBoxSelectOnDown(event) {
+        if (!_msgBatch) return;
+        if (event.button !== 0) return;
+        if (event.target === _msgBatch.bar || (_msgBatch.bar && _msgBatch.bar.contains(event.target))) return;
+        const t = event.target;
+        // 起点需要落在消息容器内（图片或图片的祖先），不拦截输入框/面板自身
+        if (root && root.contains(t)) return;
+        if (isInsideComposer(t)) return;
+        if (findMsgImageContainer(t) !== _msgBatch.container) return;
+        // 关键：按下的是【已选中】图片 → 不进入框选（这通常是"拖拽导出整组"的手势）。
+        // 保留 selected，交给原生 dragstart → dragCb 整组导出。否则框选会重算覆盖 selection。
+        const entry = (t && t.tagName === 'IMG')
+            ? _msgBatch.entries.find(e => e.img === t)
+            : null;
+        if (entry && _msgBatch.selected.has(entry.path)) {
+            _msgBoxSelect = null;
+            return;
+        }
+        _msgBoxSelect = { down: true, active: false, startX: event.clientX, startY: event.clientY, curX: event.clientX, curY: event.clientY, boxEl: null };
+    }
+    function moveMsgBoxSelect(event) {
+        if (!_msgBatch || !_msgBoxSelect || !_msgBoxSelect.down) return;
+        // 框选激活后阻止浏览器默认文本选择/图片拖动，防止与画框打架
+        try {
+            if (event.cancelable) {
+                event.preventDefault();
+                event.stopPropagation();
+            }
+        } catch { /* ignore */ }
+        _msgBoxSelect.curX = event.clientX;
+        _msgBoxSelect.curY = event.clientY;
+        if (!_msgBoxSelect.active) {
+            const dist = Math.hypot(event.clientX - _msgBoxSelect.startX, event.clientY - _msgBoxSelect.startY);
+            if (dist < 6) return;   // 防误触：移动足够大才进入框选
+            _msgBoxSelect.active = true;
+            const box = document.createElement('div');
+            box.style.cssText = 'position:fixed;z-index:999998;pointer-events:none;border:1.5px dashed var(--brand_theme,#3d9bff);background:var(--brand_theme,rgba(61,155,255,.16));border-radius:3px;';
+            document.body.appendChild(box);
+            _msgBoxSelect.boxEl = box;
+            // 进入框选后禁止 QQ 原生图片拖拽（在 dragstart capture 里拦截）
+            dlog('info', '🔎 消息图片框选激活');
+        }
+        updateMsgBoxSelection(_msgBoxSelect);
+    }
+    function upMsgBoxSelect() {
+        if (!_msgBatch || !_msgBoxSelect) return;
+        _msgBoxSelect.down = false;
+        _msgBoxSelect.active = false;
+        // 松手后移除选框虚线框（选中高亮的 outline 保留在图片上）
+        try { if (_msgBoxSelect.boxEl?.parentNode) _msgBoxSelect.boxEl.remove(); } catch {}
+        _msgBoxSelect.boxEl = null;
+    }
+    function enterMsgImageBatch(container) {
+        const s = enterMsgImageBatchView(container || null, null);
+        return !!s;
+    }
+    // 创建批量模式的视图与监听（不自动开始框选），返回 _msgBatch 状态
+    function enterMsgImageBatchView(container, preComputedEntries) {
+        try {
+            exitMsgImageBatch();
+            container = container || null;
+            if (!container) {
+                setNotice('未找到可批量选中的图片', true);
+                return null;
+            }
+            const uniq = preComputedEntries || collectMsgImgEntries(container);
+            if (!uniq.length) {
+                setNotice('图片路径无法解析，无法批量导出', true);
+                return null;
+            }
+            const s = _msgBatch = {
+                container, entries: uniq,
+                selected: new Set(),
+                bar: null, countEl: null, allBtn: null, copyBtn: null,
+                dragCb: null, keyCb: null, clickCb: null, downCb: null, moveCb: null, upCb: null
+            };
+            // 底部工具条
+            try {
+                const bar = s.bar = document.createElement('div');
+                bar.dataset.qlsbMsgbatchBar = '1';
+                bar.style.cssText = 'position:fixed;z-index:999999;left:50%;transform:translateX(-50%);bottom:16px;display:flex;align-items:center;gap:8px;background:var(--bg_top_light,#22262b);color:var(--text-primary,#c9cdd4);border:1px solid var(--border-level-1-color,rgba(127,127,127,.3));border-radius:10px;padding:8px 12px;font-size:13px;line-height:1.4;box-shadow:0 6px 20px rgba(0,0,0,.3);user-select:none;';
+                const countEl = s.countEl = document.createElement('span');
+                countEl.style.cssText = 'min-width:64px;color:var(--text-primary,#c9cdd4);';
+                const allBtn = s.allBtn = document.createElement('button');
+                allBtn.type = 'button';
+                allBtn.textContent = '全选';
+                allBtn.style.cssText = 'border:0;background:transparent;color:#3d9bff;cursor:pointer;font-size:13px;padding:4px 8px;border-radius:6px;';
+                const copyBtn = s.copyBtn = document.createElement('button');
+                copyBtn.type = 'button';
+                copyBtn.textContent = '复制';
+                copyBtn.style.cssText = 'border:0;background:#3d9bff;color:#fff;cursor:pointer;font-size:13px;padding:5px 14px;border-radius:8px;';
+                const closeBtn = document.createElement('button');
+                closeBtn.type = 'button';
+                closeBtn.textContent = '退出';
+                closeBtn.style.cssText = allBtn.style.cssText;
+                bar.append(countEl, allBtn, copyBtn, closeBtn);
+                document.body.appendChild(bar);
+                allBtn.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    ev.stopImmediatePropagation();
+                    try {
+                        const selectAll = s.selected.size !== s.entries.length;
+                        for (const e of s.entries) setMsgEntrySelected(e, selectAll);
+                        s.selected.clear();
+                        if (selectAll) for (const e of s.entries) s.selected.add(e.path);
+                        updateMsgBatchBar();
+                        dlog('info', '🔎 批量栏「全选」点击, entries=', s.entries.length, '→selected=', s.selected.size, 'selectAll=', selectAll);
+                    } catch (err) {
+                        dlog('error', '🔎 批量栏「全选」异常:', err?.message || err);
+                    }
+                });
+                copyBtn.addEventListener('click', async (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    ev.stopImmediatePropagation();
+                    const paths = Array.from(s.selected);
+                    if (!paths.length) { showMsgToast('请先框选或点选要复制的图片', true); return; }
+                    dlog('info', '🔎 批量栏「复制」点击, selected=', paths.length);
+                    // 复制前先确保原图下载（聊天记录/折叠消息未打开过的图片可能只有缩略图）
+                    await ensureBatchOriginalFiles(s.entries);
+                    copyLocalStickerFileWithResult(paths).then(result => {
+                        const ok = result?.ok === true;
+                        if (ok) {
+                            const count = result.count || result.files?.length || paths.length;
+                            // 复制成功后不自动退出批量模式：按用户要求本模式只由 ESC / 「退出」关闭，
+                            // 便于继续框选/复制其他图片
+                            showMsgToast(`已复制 ${count} 张图片到剪贴板（ESC 或「退出」结束）`);
+                        } else {
+                            showMsgToast(`复制失败：${result?.reason || '未知原因'}`, true);
+                        }
+                    }).catch(() => showMsgToast('复制失败', true));
+                });
+                closeBtn.addEventListener('click', (ev) => {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    ev.stopImmediatePropagation();
+                    exitMsgImageBatch();
+                });
+            } catch {}
+            // Ctrl+C 复制选中（capture 阶段拦截）
+            s.keyCb = async (ev) => {
+                if (!_msgBatch) return;
+                if (ev.ctrlKey && (ev.key === 'c' || ev.key === 'C')) {
+                    const paths = Array.from(_msgBatch.selected);
+                    if (paths.length) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                        ev.stopImmediatePropagation();
+                        await ensureBatchOriginalFiles(_msgBatch.entries);
+                        copyLocalStickerFileWithResult(paths).then(result => {
+                            if (result?.ok === true) {
+                                const count = result.count || result.files?.length || paths.length;
+                                showMsgToast(`已复制 ${count} 张图片到剪贴板（ESC 或「退出」结束）`);
+                            } else {
+                                showMsgToast(`复制失败：${result?.reason || '未知原因'}`, true);
+                            }
+                        }).catch(() => showMsgToast('复制失败', true));
+                    }
+                } else if (ev.key === 'Escape') {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    ev.stopImmediatePropagation();
+                    exitMsgImageBatch();
+                }
+            };
+            document.addEventListener('keydown', s.keyCb, true);
+            // 拖动框选（capture 阶段）
+            s.downCb = startMsgBoxSelectOnDown;
+            s.moveCb = moveMsgBoxSelect;
+            s.upCb = upMsgBoxSelect;
+            document.addEventListener('mousedown', s.downCb, true);
+            document.addEventListener('mousemove', s.moveCb, true);
+            document.addEventListener('mouseup', s.upCb, true);
+            // 拖拽导出：拖拽任一选中图片 = 整组导出
+            s.dragCb = (ev) => {
+                if (!_msgBatch) return;
+                const t = ev.target;
+                if (!(t && t.tagName === 'IMG')) return;
+                const entry = _msgBatch.entries.find(e => e.img === t);
+                if (!entry) return;
+                const paths = Array.from(_msgBatch.selected);
+                if (paths.length && _msgBatch.selected.has(entry.path)) {
+                    ev.preventDefault();
+                    ev.stopPropagation();
+                    ev.stopImmediatePropagation();
+                    const bridge = getBridge();
+                    if (typeof bridge?.exportLocalStickerFiles === 'function') {
+                        // 拖出前先确保原图下载（聊天记录/折叠消息未打开过的图片可能只有缩略图）
+                        ensureBatchOriginalFiles(_msgBatch.entries).then(() => {
+                            bridge.exportLocalStickerFiles(paths).then(result => {
+                                // 拖拽导出成功后不自动退出批量模式（只由 ESC / 「退出」关闭），
+                                // 支持"先拖 1 张 → 再框选/拖另一张"的连续操作
+                                showMsgToast(result?.ok === true ? `已拖出 ${paths.length} 张原图（ESC 或「退出」结束）` : `拖拽失败：${result?.reason || 'unknown'}`, result?.ok !== true);
+                            }).catch(() => showMsgToast('拖拽失败', true));
+                        });
+                    } else {
+                        showMsgToast('拖拽通道不可用', true);
+                    }
+                }
+            };
+            document.addEventListener('dragstart', s.dragCb, true);
+            // 单击图片 = 切换选中（批量模式下拦截 QQ 打开大图；未选中→选中，已选中→取消）
+            s.clickCb = (ev) => {
+                if (!_msgBatch) return;
+                const t = ev.target;
+                if (!(t && t.tagName === 'IMG')) return;
+                const entry = _msgBatch.entries.find(e => e.img === t);
+                if (!entry) return;
+                ev.preventDefault();
+                ev.stopPropagation();
+                ev.stopImmediatePropagation();
+                setMsgEntrySelected(entry, !_msgBatch.selected.has(entry.path));
+                updateMsgBatchBar();
+            };
+            document.addEventListener('click', s.clickCb, true);
+            updateMsgBatchBar();
+            dlog('info', '🔎 进入图片框选批量导出模式, 图片数=', uniq.length);
+            setNotice(`鼠标拖动框选图片，复制(${uniq.length}张)或 Ctrl+C / 拖拽导出`, false);
+            startMsgBatchKeepAlive();
+            return s;
+        } catch (e) {
+            exitMsgImageBatch();
+            dlog('error', '❌ 进入图片框选批量导出模式异常:', e?.message || e);
+            setNotice('批量导出初始化失败', true);
+            return null;
+        }
+    }
     function handleChatMessageImageContextMenu(event) {
         if (!event || !(event.target instanceof Node)) return;
         if (root && root.contains(event.target)) return;
+        // 在本地贴纸查看器内右键：交给查看器自己的菜单（复制/另存为/添加到贴纸），
+        // 不再注入/弹出"添加到贴纸、批量选图"（查看器里不需要批量选图）
+        if (stickerLightbox && stickerLightbox.isOpen() && stickerLightbox.contains(event.target)) return;
+        // 每次右键前先清掉可能残留在旧菜单里的注入项（防止旧菜单误导下一次注入定位）
+        try { document.querySelectorAll?.('[data-qlsb-item], [data-qlsb-sep]').forEach(n => { try { n.remove(); } catch {} }); } catch {}
         const target = event.target instanceof Element ? event.target : null;
         if (!target) return;
         console.debug('[QQNT-Toolbox] handleChatMessageImageContextMenu 触发, tagName:', target.tagName);
@@ -4539,50 +4743,42 @@ export function createLocalStickerController(options = {}) {
         }
         dlog('info', '🔎 右键图片解析: imagePath=', String(info.imagePath || '').slice(0, 90) || '(空)', ', imageUrl=', info.imageUrl ? '有' : '无');
         pendingAddToStickerAnchor = info;
+        lastAddToStickerAnchor = info;
         const x = typeof event.clientX === 'number' ? event.clientX : 0;
         const y = typeof event.clientY === 'number' ? event.clientY : 0;
-        // 清理旧的 MutationObserver
-        if (pendingAddToStickerObs) {
-            try { pendingAddToStickerObs.disconnect(); } catch {}
-            pendingAddToStickerObs = null;
-        }
+        // 记录/折叠消息图（image-content）与输入框贴纸图（editor-el）右键：
+        //   记录/折叠的右键菜单由 QQ 在独立窗口层渲染，DOM 摸不到 → 注入必失败（日志证实）；
+        //   输入框贴纸图注入虽成功，但菜单末端常落在窗口底部被发送栏遮挡、按钮点了没反应。
+        // 聊天显示区：注入虽可成功，但会与浮层兜底"先浮层后按钮"同时出现（不稳定）。
+        // 所有消息图片右键【一律直接弹右侧浮层】（添加到贴纸 / 批量选图），不再往原生菜单注入按钮。
+        const isRecordImg = target.classList?.contains?.('image-content') || !!target.closest?.('[class*="image-content"]');
+        const isComposerImg = /editor-el/i.test(String(target.className || '')) || !!target.closest?.('msg-img[class*="editor-el"]');
         window.clearTimeout(pendingAddToStickerCleanupAt);
-        const tryInsert = () => {
+        window.setTimeout(() => {
             try {
-                const now = Date.now();
-                // 冷却 250ms：过滤掉"我们注入造成的自身突变"，同时保留对 QQ 真正重渲染的响应
-                if (now - _menuInjectCooldownAt < 250) return;
-                _menuInjectCooldownAt = now;
-                insertAddToStickerIntoMenu(info, x, y);
-            } catch (e) { /* ignore */ }
-        };
-        // 立即 + 20/120/260ms 各尝试一次（React 菜单弹出有延迟）
-        [0, 20, 120, 260, 420].forEach(t => setTimeout(tryInsert, t));
-        // 同时观察整棵 DOM + shadow roots（menu 插入不冒泡）
-        try {
-            pendingAddToStickerObs = new MutationObserver(() => tryInsert());
-            pendingAddToStickerObs.observe(document.documentElement, {
-                childList: true,
-                subtree: true
-            });
-            const roots = walkAllRoots(document);
-            for (const r of roots) {
-                if (r instanceof ShadowRoot) {
-                    try {
-                        const o = new MutationObserver(() => tryInsert());
-                        o.observe(r, { childList: true, subtree: true });
-                        setTimeout(() => { try { o.disconnect(); } catch {}; }, 900);
-                    } catch { /* ignore */ }
+                if (document.querySelector?.('[data-qlsb-item="add-to-sticker"]')) return;
+                // 按场景传偏移（= 原生菜单实测宽度 + 0px 空隙）：
+                //   输入区原生菜单 ≈165px，实测仍有 ~10px 重叠 → 190
+                //   聊天记录原生菜单 ≈140px → 148；折叠消息原生菜单 ≈150px → 158
+                //   聊天显示区原生菜单（含多选/添加表情/删除等）较宽 → 180
+                // showFloatingMenu 内部会先尝试动态测量原生菜单，测量失败才用这里的预设兜底。
+                let hint = 158; // 默认按折叠消息宽度
+                if (isComposerImg) {
+                    hint = 190;
+                } else if (isRecordImg) {
+                    // 聊天记录窗口（#/record 或 record 容器）宽度较窄 ≈140px；主聊天里的折叠消息 ≈150px
+                    const recordHash = /^#\/record($|\?)/.test(String(location.hash || ''));
+                    const recordScope = !!target.closest?.('.chat-record-list, .msg-record-container, .record-msg-panel, .message-panel');
+                    hint = (recordHash || recordScope) ? 148 : 158;
+                } else {
+                    hint = 180; // 聊天显示区原生菜单（多选/添加表情/删除等）实测较宽
                 }
-            }
-        } catch { /* ignore */ }
-        pendingAddToStickerCleanupAt = window.setTimeout(() => {
-            if (pendingAddToStickerObs) {
-                try { pendingAddToStickerObs.disconnect(); } catch {}
-                pendingAddToStickerObs = null;
-            }
-            pendingAddToStickerAnchor = null;
-        }, 1000);
+                if (showFloatingMenu(info, x, y, hint)) {
+                    dlog('info', '🔎 消息图片右键 → 直接右侧浮层（右键点=', Math.round(x), ',', Math.round(y), '，偏移预设=', hint, '）');
+                }
+            } catch { /* ignore */ }
+        }, 120);
+        return;
     }
 
     function isImageElement(target) {
@@ -4622,16 +4818,20 @@ export function createLocalStickerController(options = {}) {
     }
 
     let suggestionPopup = null;
-    let suggestionItems = [];
+    let suggestionItems = [];       // 全部匹配结果（最多 SUGGESTION_MAX_ITEMS 条）
+    let suggestionPage = 0;         // 当前页（每页 SUGGESTION_PAGE_SIZE 个）
     let suggestionTarget = null;
     let suggestionTokenText = '';
     let debounceSuggestionTimer = 0;
+    const SUGGESTION_PAGE_SIZE = 10;   // 每页显示的候选数（一屏一行）
+    const SUGGESTION_MAX_ITEMS = 100;  // 最多收录的结果数（最多翻 10 页），防索引库量级过大爆内存
     function closeSuggestionPopup() {
         if (suggestionPopup && suggestionPopup.parentNode) {
             suggestionPopup.remove();
         }
         suggestionPopup = null;
         suggestionItems = [];
+        suggestionPage = 0;
         suggestionTarget = null;
         suggestionTokenText = '';
         window.clearTimeout(debounceSuggestionTimer);
@@ -4641,6 +4841,7 @@ export function createLocalStickerController(options = {}) {
             closeSuggestionPopup();
             return;
         }
+        // 创建弹窗（仅首次）
         if (!suggestionPopup) {
             const popup = document.createElement('div');
             popup.className = 'qls-suggestion-popup';
@@ -4662,13 +4863,40 @@ export function createLocalStickerController(options = {}) {
             ].join(';');
             suggestionPopup = popup;
             popup.addEventListener('mousedown', ev => ev.preventDefault());
+            // 鼠标滚轮：翻页（上一页/下一页），每页 10 个表情，不会动高亮选择
+            popup.addEventListener('wheel', ev => {
+                ev.preventDefault();
+                if (!suggestionItems.length) return;
+                const delta = ev.deltaY || ev.deltaX;
+                if (!delta) return;
+                const totalPages = Math.max(1, Math.ceil(suggestionItems.length / SUGGESTION_PAGE_SIZE));
+                const dir = delta > 0 ? 1 : -1;
+                const next = Math.min(totalPages - 1, Math.max(0, suggestionPage + dir));
+                if (next !== suggestionPage) {
+                    suggestionPage = next;
+                    renderSuggestionPage();
+                }
+            }, { passive: false });
             document.body.appendChild(popup);
         }
-        suggestionItems = matches.slice(0, 8);
+        suggestionItems = matches.slice(0, SUGGESTION_MAX_ITEMS);
+        suggestionPage = 0;
         suggestionTarget = target;
         suggestionTokenText = tokenText;
-        suggestionPopup.innerHTML = '';
-        suggestionItems.forEach((entry, idx) => {
+        renderSuggestionPage();
+    }
+
+    // 渲染当前页（suggestionPage）的候选，并定位弹窗
+    function renderSuggestionPage() {
+        const popup = suggestionPopup;
+        if (!popup) return;
+        popup.innerHTML = '';
+        const totalPages = Math.max(1, Math.ceil(suggestionItems.length / SUGGESTION_PAGE_SIZE));
+        suggestionPage = Math.min(suggestionPage, totalPages - 1);
+        const start = suggestionPage * SUGGESTION_PAGE_SIZE;
+        const pageItems = suggestionItems.slice(start, start + SUGGESTION_PAGE_SIZE);
+        pageItems.forEach((entry, idx) => {
+            const globalIdx = start + idx;
             const item = document.createElement('button');
             item.type = 'button';
             item.title = entry.label + (entry.packLabel ? `（${entry.packLabel}）` : '');
@@ -4695,8 +4923,8 @@ export function createLocalStickerController(options = {}) {
             });
             item.addEventListener('click', () => {
                 // 先快照条目再关闭：document 捕获阶段的"点击外部关闭"会先清空 suggestionItems，
-                // 若在这里才读 suggestionItems[idx] 会拿到 undefined 导致点选无效。
-                const hit = suggestionItems[idx];
+                // 若在这里才读 suggestionItems[globalIdx] 会拿到 undefined 导致点选无效。
+                const hit = suggestionItems[globalIdx];
                 closeSuggestionPopup();
                 if (hit) {
                     activateSticker(hit.path, { type: 'suggestion' });
@@ -4706,6 +4934,12 @@ export function createLocalStickerController(options = {}) {
             media.style.cssText = 'width:46px;height:46px;object-fit:contain;';
             if (media instanceof HTMLImageElement) {
                 media.referrerPolicy = 'no-referrer';
+                // 默认加载原图（GIF 动图），失败时保留缩略图。鼠标悬停也保持原图不切换
+                getOriginalPreviewUrl(entry.path).then(originalUrl => {
+                    if (originalUrl && media.isConnected && media.src !== originalUrl) {
+                        media.src = originalUrl;
+                    }
+                }).catch(() => {});
             }
             const label = document.createElement('div');
             label.textContent = entry.label.length > 6 ? entry.label.slice(0, 6) + '…' : entry.label;
@@ -4714,32 +4948,46 @@ export function createLocalStickerController(options = {}) {
             if (idx === 0) {
                 item.style.background = 'var(--overlay_hover, rgba(0,0,0,.06))';
             }
-            suggestionPopup.appendChild(item);
+            popup.appendChild(item);
         });
-        const rect = typeof target.getBoundingClientRect === 'function'
-            ? target.getBoundingClientRect()
-            : { left: window.innerWidth / 2, top: window.innerHeight / 2, bottom: window.innerHeight / 2, width: 0 };
-        const popupRect = suggestionPopup.getBoundingClientRect();
-        let top = rect.top - popupRect.height - 6;
-        if (top < 8) {
-            top = rect.bottom + 6;
+        // 页码指示（仅当有多页时）
+        if (totalPages > 1) {
+            const indicator = document.createElement('div');
+            indicator.style.cssText = 'flex:none;align-self:center;font-size:11px;color:var(--text-secondary, #888);padding:0 4px;user-select:none;';
+            indicator.textContent = `${suggestionPage + 1}/${totalPages}`;
+            popup.appendChild(indicator);
         }
-        let left = Math.min(
-            Math.max(8, rect.left),
-            window.innerWidth - popupRect.width - 8
-        );
-        suggestionPopup.style.left = `${left}px`;
-        suggestionPopup.style.top = `${top}px`;
+        // 定位弹窗
+        if (suggestionTarget instanceof Node) {
+            const rect = typeof suggestionTarget.getBoundingClientRect === 'function'
+                ? suggestionTarget.getBoundingClientRect()
+                : { left: window.innerWidth / 2, top: window.innerHeight / 2, bottom: window.innerHeight / 2, width: 0 };
+            const popupRect = popup.getBoundingClientRect();
+            let top = rect.top - popupRect.height - 6;
+            if (top < 8) {
+                top = rect.bottom + 6;
+            }
+            let left = Math.min(
+                Math.max(8, rect.left),
+                window.innerWidth - popupRect.width - 8
+            );
+            popup.style.left = `${left}px`;
+            popup.style.top = `${top}px`;
+        }
     }
+
     function getActiveSuggestionIndex() {
         if (!suggestionPopup) return -1;
-        const children = Array.from(suggestionPopup.children);
+        // 只统计 item 按钮（排除页码指示器 div）
+        const children = Array.from(suggestionPopup.children).filter(
+            child => child instanceof HTMLButtonElement
+        );
         for (let i = 0; i < children.length; i += 1) {
             if (children[i].style.background && children[i].style.background !== 'transparent') return i;
         }
         return 0;
     }
-    function showFloatingMenu(anchorInfo, x, y) {
+    function showFloatingMenu(anchorInfo, x, y, offsetHint) {
         const themeBg = 'var(--bg_top_light, var(--background-05, #ffffff))';
         const themeFg = 'var(--text-primary, var(--text-01, #1f2329))';
         const themeBorder = 'var(--border-level-1-color, rgba(127,127,127,.18))';
@@ -4750,30 +4998,101 @@ export function createLocalStickerController(options = {}) {
         menu.style.cssText = `position:fixed;z-index:2147483647;min-width:168px;padding:4px 0;background:${themeBg};border:1px solid ${themeBorder};border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.18);font:13px/1.4 "Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:${themeFg};user-select:none;`;
         const item = document.createElement('div');
         item.setAttribute('role', 'menuitem');
-        item.style.cssText = `display:flex;align-items:center;gap:8px;padding:8px 14px;cursor:pointer;white-space:nowrap;`;
+        item.style.cssText = `display:flex;align-items:center;gap:8px;padding:6px 14px;cursor:pointer;white-space:nowrap;`;
         item.innerHTML = `<span aria-hidden="true" style="display:inline-grid;place-items:center;width:16px;height:16px;flex:0 0 16px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5v14M5 12h14"/></svg></span><span>添加到本地贴纸…</span>`;
-        item.addEventListener('mouseenter', () => { item.style.background = 'rgba(18,183,245,.12)'; });
-        item.addEventListener('mouseleave', () => { item.style.background = ''; });
+        const itemLinkStyle = i => {
+            i.addEventListener('mouseenter', () => { i.style.background = 'rgba(18,183,245,.12)'; });
+            i.addEventListener('mouseleave', () => { i.style.background = ''; });
+        };
+        itemLinkStyle(item);
         item.addEventListener('click', e => {
             e.preventDefault();
             e.stopPropagation();
-            const captured = pendingAddToStickerAnchor || anchorInfo;
+            const captured = pendingAddToStickerAnchor || lastAddToStickerAnchor || anchorInfo;
             menu.remove();
             if (typeof openAddToStickerDialog === 'function') openAddToStickerDialog(captured, pendingAddToStickerImgEl);
         });
         menu.appendChild(item);
+        // 独立的"批量选图"浮层项（设置里关闭则不显示）
+        try {
+            if (getConfig().msgBatchSelectEnabled !== false) {
+                const batchItem = document.createElement('div');
+                batchItem.setAttribute('role', 'menuitem');
+                batchItem.style.cssText = item.style.cssText;
+                batchItem.innerHTML = `<span aria-hidden="true" style="display:inline-grid;place-items:center;width:16px;height:16px;flex:0 0 16px;"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M8 12h8M12 8v8"/></svg></span><span>批量选图</span>`;
+                itemLinkStyle(batchItem);
+                batchItem.addEventListener('click', e => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    menu.remove();
+                    if (typeof fireMsgBatchSelect === 'function') fireMsgBatchSelect();
+                });
+                menu.appendChild(batchItem);
+            }
+        } catch { /* ignore */ }
         document.body.appendChild(menu);
         const rect = menu.getBoundingClientRect();
         const menuW = rect.width || 168;
         const menuH = rect.height || 40;
         const vw = window.innerWidth || document.documentElement.clientWidth || 800;
         const vh = window.innerHeight || document.documentElement.clientHeight || 600;
-        let posX = x || 0;
-        let posY = y || 0;
-        if (posX + menuW > vw - 8) posX = Math.max(8, vw - menuW - 8);
+        // 浮层放在右键弹出（QQ 原生日菜单）的【右侧】，不再与原生菜单重叠。
+        // 优先动态测量当前打开的原生右键菜单：聊天输入区等场景菜单在 DOM 里可测到，
+        // 直接用"原生菜单右边缘 + 0px"贴住（严丝合缝）；测量失败（聊天记录/折叠消息的
+        // 原生菜单在独立窗口层，DOM 摸不到）才回退到调用方传入的 offsetHint 预设。
+        // 各场景原生菜单实测宽度（QQ 截图量取）：聊天输入区≈165px、聊天记录≈140px、折叠消息≈150px。
+        // offsetHint 由调用方按场景传入（菜单宽 + 0px 空隙）；未传时默认 150。
+        const gap = 0;
+        let nativeRight = null;
+        let nativeLeft = null;
+        let nativeTop = null;
+        try {
+            const candidates = document.querySelectorAll('[role="menu"], [class*="context-menu"], [class*="ctx-menu"], .q-context-menu, .menu-container');
+            let best = null;
+            let bestDist = Infinity;
+            for (const el of candidates) {
+                if (!(el instanceof Element)) continue;
+                if (el.id === 'qlsb-floating-menu' || el.contains(menu) || menu.contains(el)) continue;
+                const r = el.getBoundingClientRect();
+                if (r.width < 50 || r.height < 30) continue;
+                if (r.right <= 0 || r.bottom <= 0 || r.left >= vw || r.top >= vh) continue;
+                if (r.width >= vw * 0.5 || r.height >= vh * 0.5) continue; // 视口级灰底壳
+                const cx = r.left + r.width / 2;
+                const cy = r.top + r.height / 2;
+                const dist = Math.hypot(cx - x, cy - y);
+                if (dist < bestDist && dist < 500) { bestDist = dist; best = el; }
+            }
+            if (best) {
+                const br = best.getBoundingClientRect();
+                nativeRight = br.right;
+                nativeLeft = br.left;
+                nativeTop = br.top;
+            }
+        } catch { /* ignore */ }
+        let posX = (x || 0);
+        let side = 'right';
+        if (nativeRight != null) {
+            // 动态测量成功：紧贴原生菜单右侧（0px 空隙，严丝合缝）
+            posX = nativeRight + gap;
+            if (posX + menuW > vw - 8) {
+                posX = Math.max(8, nativeLeft - menuW - gap); // 右侧放不下 → 原生菜单左侧，同样 0px 空隙
+                side = 'left';
+            }
+        } else {
+            // 回退：按点击点 + 预设宽度估算（两侧空隙统一 0px）
+            const nativeMenuW = (typeof offsetHint === 'number' && offsetHint > 0) ? offsetHint : 150;
+            posX = (x || 0) + nativeMenuW + gap;
+            if (posX + menuW > vw - 8) {
+                posX = Math.max(8, (x || 0) - menuW - gap);
+                side = 'left';
+            }
+        }
+        // 高度对齐：能测到原生菜单时直接对齐其顶部；测不到则对齐右键点击点的 y
+        let posY = nativeTop != null ? nativeTop : (y || 0);
         if (posY + menuH > vh - 8) posY = Math.max(8, vh - menuH - 8);
         if (posX < 8) posX = 8;
         if (posY < 8) posY = 8;
+        dlog('info', `🔎 浮层定位: 侧=${side} x=${Math.round(posX)} y=${Math.round(posY)}（点击=${Math.round(x)},${Math.round(y)} 视口=${Math.round(vw)}x${Math.round(vh)} 菜单宽=${Math.round(menuW)} 原生菜单测量=${nativeRight != null ? '成功' : '失败'}）`);
         menu.style.left = `${posX}px`;
         menu.style.top = `${posY}px`;
         const closeOnOutside = (ev) => {
@@ -4805,7 +5124,10 @@ export function createLocalStickerController(options = {}) {
     }
     function setActiveSuggestionIndex(idx) {
         if (!suggestionPopup) return;
-        const children = Array.from(suggestionPopup.children);
+        // 只操作 item 按钮（排除页码指示器 div）
+        const children = Array.from(suggestionPopup.children).filter(
+            child => child instanceof HTMLButtonElement
+        );
         const len = children.length;
         const next = ((idx % len) + len) % len;
         children.forEach((child, i) => {
@@ -4813,7 +5135,7 @@ export function createLocalStickerController(options = {}) {
         });
     }
     function confirmSuggestionIndex(idx) {
-        const entry = suggestionItems[idx];
+        const entry = suggestionItems[suggestionPage * SUGGESTION_PAGE_SIZE + idx];
         if (!entry) {
             closeSuggestionPopup();
             return;
@@ -4893,9 +5215,19 @@ export function createLocalStickerController(options = {}) {
             return;
         }
         if (anchorEl instanceof Node) {
-            openSuggestionPopup(anchorEl, matches.slice(0, 12), token);
+            openSuggestionPopup(anchorEl, matches.slice(0, SUGGESTION_MAX_ITEMS), token);
         }
     }
+    // 统一的建议索引触发：防抖后提取 token 并运行搜索引擎（input / paste / keyup 共用）
+    function scheduleComposerSuggest(target) {
+        window.clearTimeout(debounceSuggestionTimer);
+        debounceSuggestionTimer = window.setTimeout(() => {
+            const token = extractTokenFromEditor(target);
+            console.debug('[QQNT-Toolbox] handleComposerInput token:', JSON.stringify(token));
+            runSuggestionEngine(token, target);
+        }, 120);
+    }
+
     function handleComposerInput(event) {
         const target = event.target;
         try {
@@ -4906,12 +5238,39 @@ export function createLocalStickerController(options = {}) {
         }
         console.debug('[QQNT-Toolbox] handleComposerInput 触发，索引条目:', stickerKeywordIndex.length, 'target:', target?.tagName);
         dlog('log', 'handleComposerInput 触发，索引条目:', stickerKeywordIndex.length);
-        window.clearTimeout(debounceSuggestionTimer);
-        debounceSuggestionTimer = window.setTimeout(() => {
-            const token = extractTokenFromEditor(target);
-            console.debug('[QQNT-Toolbox] handleComposerInput token:', JSON.stringify(token));
-            runSuggestionEngine(token, target);
-        }, 120);
+        scheduleComposerSuggest(target);
+    }
+
+    // 粘贴兜底：QQ 编辑器（ProseMirror）粘贴时可能不派发标准 input 事件，
+    // 用 paste 事件延时到 DOM 更新后再触发索引，保证 Ctrl+V 粘贴的文字能命中备注
+    function handleComposerPaste(event) {
+        const target = event.target;
+        try {
+            if (!isInsideComposer(target)) return;
+        } catch {
+            return;
+        }
+        // 粘贴后内容尚未写入 DOM，下一帧再走统一防抖提取
+        window.setTimeout(() => scheduleComposerSuggest(target), 0);
+    }
+
+    // 删除 / 英文输入兜底：Backspace/Delete 删除文字时可能不触发 input 事件，
+    // 直接输入英文（字母/数字）时 ProseMirror 也可能不派发标准 input 事件，
+    // 用 keyup 兜底触发索引（中文输入法由 compositionend → input 事件处理）
+    function handleComposerKeyup(event) {
+        if (event.isComposing) return;
+        const key = event.key;
+        // Backspace/Delete 删除，以及单字符键（英文/数字）→ 触发索引
+        if (key !== 'Backspace' && key !== 'Delete' && (typeof key !== 'string' || key.length !== 1)) {
+            return;
+        }
+        const target = event.target;
+        try {
+            if (!isInsideComposer(target)) return;
+        } catch {
+            return;
+        }
+        scheduleComposerSuggest(target);
     }
     function handleComposerComposition(event) {
         const target = event?.target;
@@ -5019,6 +5378,14 @@ export function createLocalStickerController(options = {}) {
         } else {
             loadStore(force);
         }
+        // 无论复用还是重建，都让焦点进入面板（聚焦当前分组按钮），
+        // 否则焦点留在聊天输入框 → isFocusInEditable() 拦截左右键，预选无法激活。
+        // 渲染是异步的，等面板可见后下一帧再聚焦，确保分组按钮已渲染。
+        requestAnimationFrame(() => {
+            if (root && !root.hidden && activePackKey) {
+                focusPackButton(activePackKey);
+            }
+        });
     }
 
     function toggle(nextAnchor) {
@@ -5125,8 +5492,17 @@ export function createLocalStickerController(options = {}) {
             toggle(nativeEntry);
             return;
         }
+        // 有子弹窗（备注/移动/添加贴纸对话框）打开时，点击弹窗内部/遮罩不关闭面板，
+        // 由弹窗自身的 click 处理（e.target === layer）负责关闭弹窗
+        const openDialog = document.querySelector('.qls-dialog-layer:not([hidden])');
+        const insideDialog = openDialog instanceof Element
+            && openDialog.isConnected
+            && openDialog.contains(event.target);
+        // 查看器打开时，点击查看器内部也不关闭面板（查看器关闭后面板仍保留）
+        const insideLightbox = !!(stickerLightbox && stickerLightbox.isOpen()
+            && stickerLightbox.contains(event.target));
         if (!root?.hidden && !root.contains(event.target) && !anchor?.contains?.(event.target) &&
-            !onFloatingUi) {
+            !onFloatingUi && !insideDialog && !insideLightbox) {
             close();
         }
     }
@@ -5143,6 +5519,23 @@ export function createLocalStickerController(options = {}) {
         consumeEvent(event);
         if (event.type === 'click' && performance.now() - lastNativePointerActivation > 500) {
             toggle(nativeEntry);
+        }
+    }
+
+    // 判断当前焦点是否在可编辑区域（聊天输入框等），是则热键让位，避免干扰打字
+    function isFocusInEditable() {
+        const el = document.activeElement;
+        if (!(el instanceof Element)) return false;
+        if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
+            return true;
+        }
+        if (el.isContentEditable) return true;
+        // 兜底：向上找 contenteditable / composer 容器
+        try {
+            const composer = el.closest?.('.ck-content, .qq-msg-editor, [contenteditable="true"], textarea, input, [role="textbox"]');
+            return Boolean(composer);
+        } catch {
+            return false;
         }
     }
 
@@ -5173,6 +5566,62 @@ export function createLocalStickerController(options = {}) {
             consumeEvent(event);
             close();
             return;
+        }
+        // 分组栏键盘导航：左右方向键只移动高亮选择（不切换分组内容），回车才真正切换。
+        // 左右键：面板打开即可用，不依赖焦点落在面板内（焦点在聊天输入框也能激活预选）。
+        // 但有弹窗（重命名/移动对话框）打开时让位，避免干扰对话框输入框的光标移动。
+        const dialogOpen = document.querySelector('.qls-dialog-layer')?.contains?.(document.activeElement);
+        if (root && !root.hidden && root.isConnected && !dialogOpen &&
+            (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || !isFocusInEditable())) {
+            if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                const dir = event.key === 'ArrowRight' ? 1 : -1;
+                consumeEvent(event);
+                navigatePackHighlight(dir);
+                return;
+            }
+            // Enter：把高亮的分组真正切换进去（只在高亮 ≠ 当前内容时才渲染）
+            if (event.key === 'Enter' && highlightedPackKey && highlightedPackKey !== activePackKey) {
+                const packs = store?.stickerPacks;
+                const pack = Array.isArray(packs)
+                    ? packs.find(p => packIdentity(p) === highlightedPackKey)
+                    : null;
+                if (pack) {
+                    consumeEvent(event);
+                    renderPack(pack);
+                    return;
+                }
+            }
+        }
+        // 内容区视野热键：↑/↓ 逐行、PgUp/PgDn 翻页、Home/End 置顶/置底。
+        // 只改变视野，不修改表情位置；面板打开即可用（焦点不在可编辑区域）
+        if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End'].includes(event.key) &&
+            root && !root.hidden && root.isConnected &&
+            !isFocusInEditable()) {
+            const scrollTarget = content;
+            if (scrollTarget instanceof HTMLElement) {
+                if (event.key === 'Home') {
+                    scrollTarget.scrollTop = 0;
+                    consumeEvent(event);
+                    return;
+                }
+                if (event.key === 'End') {
+                    scrollTarget.scrollTop = scrollTarget.scrollHeight;
+                    consumeEvent(event);
+                    return;
+                }
+                const dir = (event.key === 'ArrowDown' || event.key === 'PageDown') ? 1 : -1;
+                if (event.key === 'PageUp' || event.key === 'PageDown') {
+                    // 翻页：按一屏滚动（留 12% 重叠，方便连贯阅读）
+                    const page = Math.max(120, scrollTarget.clientHeight * 0.88);
+                    scrollTarget.scrollTop += dir * page;
+                } else {
+                    // 逐行：步长 ≈ 一行贴纸高度（接近滚轮一格的手感），按住方向键可连续滚动
+                    const step = Math.max(48, Math.round((scrollTarget.clientHeight || 320) / 6));
+                    scrollTarget.scrollTop += dir * step;
+                }
+                consumeEvent(event);
+                return;
+            }
         }
         const config = getConfig();
         if (!config.enabled || config.entryMode !== 'replace' || !['Enter', ' '].includes(event.key)) {
@@ -5223,63 +5672,8 @@ export function createLocalStickerController(options = {}) {
         }
     }
 
-    // ============ 浮动诊断 Tooltip 系统（body 级，不受容器裁剪） ============
-    let _floatTooltipEl = null;
-    function showFloatTooltip(anchor, text) {
-        if (!text) return;
-        if (!_floatTooltipEl) {
-            _floatTooltipEl = document.createElement('div');
-            _floatTooltipEl.className = 'qls-tooltip-float';
-            document.body.appendChild(_floatTooltipEl);
-        }
-        _floatTooltipEl.textContent = text;
-        _floatTooltipEl.dataset.visible = 'true';
-        requestAnimationFrame(() => {
-            try {
-                const rect = anchor.getBoundingClientRect();
-                const vw = window.innerWidth;
-                const vh = window.innerHeight;
-                const ttRect = _floatTooltipEl.getBoundingClientRect();
-                let left = rect.left + rect.width / 2;
-                let top = rect.top - ttRect.height - 10;
-                if (top < 8) {
-                    top = rect.bottom + 10;
-                }
-                if (left < 8) left = 8;
-                if (left + ttRect.width > vw - 8) left = vw - ttRect.width - 8;
-                _floatTooltipEl.style.left = left + 'px';
-                _floatTooltipEl.style.top = top + 'px';
-                _floatTooltipEl.style.transform = 'translateX(-50%)';
-            } catch { /* ignore */ }
-        });
-    }
-    function hideFloatTooltip() {
-        if (_floatTooltipEl) {
-            _floatTooltipEl.dataset.visible = 'false';
-        }
-    }
-    function installTooltipDelegation() {
-        document.addEventListener('mouseover', (e) => {
-            const target = e.target;
-            if (target instanceof Element) {
-                const sticker = target.closest('.qls-sticker[data-diagnostic]');
-                if (sticker) {
-                    const text = sticker.getAttribute('data-diagnostic') || '';
-                    if (text) showFloatTooltip(sticker, text);
-                    return;
-                }
-            }
-            hideFloatTooltip();
-        }, true);
-        document.addEventListener('mouseout', (e) => {
-            const target = e.target;
-            if (target instanceof Element && target.classList?.contains('qls-sticker')) {
-                hideFloatTooltip();
-            }
-        }, true);
-        document.addEventListener('scroll', hideFloatTooltip, true);
-        window.addEventListener('resize', hideFloatTooltip, true);
-    }
+    // 浮动诊断 Tooltip 系统已抽离到 local-sticker/tooltip.js
+    // （showFloatTooltip / hideFloatTooltip / installTooltipDelegation）
 
     // ============ BUG2：复制输入框内的本地贴纸 ============
     // QQ 对 data: URL 的贴纸做复制时无法解析到本地文件，会提示"文件不存在"。
@@ -5288,6 +5682,9 @@ export function createLocalStickerController(options = {}) {
     // 这样就能直接粘贴到其他窗口。非贴纸复制（文字/普通图片）不拦截。
     function resolveLocalStickerPathFromElement(element) {
         if (!(element instanceof Element)) return '';
+        // 统一出口：任何反查出的路径都先把 Thumb 段归一成 Ori（【原图】优先）。
+        // 复制/拖拽/批量导出都走这里，保证出来的都是原图；没有原图时才退回 Thumb。
+        const ori = p => normalizeToOriginal(p);
         // ① msg-img[data] 的 data JSON（schema 注入的贴纸 / 拖入的消息图都带 localPath）→ 权威来源
         if (element.tagName?.toLowerCase?.() === 'msg-img') {
             const data = element.getAttribute('data');
@@ -5295,38 +5692,38 @@ export function createLocalStickerController(options = {}) {
                 try {
                     const parsed = JSON.parse(data);
                     const p = String(parsed?.localPath || parsed?.path || '').trim();
-                    if (/^[a-zA-Z]:[\\/]/.test(p)) return p;
+                    if (/^[a-zA-Z]:[\\/]/.test(p)) return ori(p);
                 } catch { /* ignore */ }
             }
             // msg-img 内部可能有 <img> 子元素 → 用 img 解析（data-url / appimg://）
             const innerImg = element.querySelector?.('img');
             if (innerImg) {
                 const innerPath = resolveStickerPathFromImg(innerImg);
-                if (innerPath) return innerPath;
+                if (innerPath) return ori(innerPath);
             }
         }
         // ② img 自身的真实磁盘路径最可靠（拖入消息图：data-url 本地路径 / src appimg:// 或本地路径）。
         //    必须优先于 data-sticker-path —— 防止被误打的贴纸路径盖过消息图真实路径。
         const dataUrlRaw = String(element.getAttribute('data-url') || '').trim();
-        if (/^[a-zA-Z]:[\\/]/.test(dataUrlRaw)) return dataUrlRaw;
+        if (/^[a-zA-Z]:[\\/]/.test(dataUrlRaw)) return ori(dataUrlRaw);
         const srcRaw = String(element.getAttribute('src') || '').trim();
-        if (/^[a-zA-Z]:[\\/]/.test(srcRaw)) return srcRaw;
+        if (/^[a-zA-Z]:[\\/]/.test(srcRaw)) return ori(srcRaw);
         if (/^appimg:\/\//i.test(srcRaw)) {
             try {
                 const raw = srcRaw.slice(srcRaw.indexOf('appimg://') + 'appimg://'.length);
                 const decoded = decodeURIComponent(raw);
                 const candidate = decoded.replace(/\//g, '\\');
-                if (/^[a-zA-Z]:\\/.test(candidate)) return candidate;
+                if (/^[a-zA-Z]:\\/.test(candidate)) return ori(candidate);
             } catch { /* ignore */ }
         }
         // ③ 我们注入的标记（data: URL 贴纸需要）
         for (const attr of ['data-sticker-path', 'data-local-path']) {
             const value = String(element.getAttribute(attr) || '').trim();
-            if (/^[a-zA-Z]:[\\/]/.test(value)) return value;
+            if (/^[a-zA-Z]:[\\/]/.test(value)) return ori(value);
         }
         // ④ data: URL 反向索引兜底
         const imgPath = resolveStickerPathFromImg(element);
-        if (imgPath) return imgPath;
+        if (imgPath) return ori(imgPath);
         return '';
     }
 
@@ -5489,6 +5886,48 @@ export function createLocalStickerController(options = {}) {
                 resolve(canvas.toDataURL('image/png'));
             } catch { resolve(''); }
         });
+    }
+
+    async function copyLocalStickerFileWithResult(stickerPathOrPaths) {
+        const paths = Array.isArray(stickerPathOrPaths)
+            ? stickerPathOrPaths
+            : (String(stickerPathOrPaths || '').trim() ? [String(stickerPathOrPaths).trim()] : []);
+        if (!paths.length) return { ok: false, reason: 'empty', count: 0 };
+        const bridge = getBridge();
+        if (typeof bridge?.copyLocalStickerImage !== 'function') return { ok: false, reason: 'no-bridge', count: 0 };
+        try {
+            const result = await bridge.copyLocalStickerImage(paths);
+            if (result?.ok === true) {
+                dlog('info', '[COPY-DEBUG] ✅ 剪贴板写入成功:', { count: result.count || result.files?.length || 1, source: result.source || 'unknown', files: result.files });
+                return result;
+            }
+            // 单张 nativeImage 解码失败（个别 GIF）→ 画布转 PNG 兜底，让 QQ 仍能粘成图片
+            if (result?.reason === 'decode-failed' && paths.length === 1) {
+                try {
+                    const raw = await bridge.readLocalStickerBlob(paths[0]);
+                    if (raw?.ok && raw.base64) {
+                        const mime = String(raw.mime || '').trim() || 'image/png';
+                        const dataUrl = `data:${mime};base64,${raw.base64}`;
+                        const pngBase64 = await renderDataUrlToPngBase64(dataUrl);
+                        if (pngBase64 && typeof bridge.copyLocalStickerPng === 'function') {
+                            const res2 = await bridge.copyLocalStickerPng({ base64: pngBase64, html: `<img src="${dataUrl}" />` });
+                            if (res2?.ok === true) {
+                                dlog('info', '[COPY-DEBUG] ✅ 单图解码失败，画布转 PNG 写入成功:', { fileName: result.fileName });
+                                return res2;
+                            }
+                            dlog('error', '[COPY-DEBUG] ❌ 画布转 PNG 写入失败:', String(res2?.reason || 'unknown'));
+                        }
+                    }
+                } catch (error) {
+                    dlog('error', '[COPY-DEBUG] ❌ 画布转 PNG 兜底异常:', error?.message || error);
+                }
+            }
+            dlog('error', '[COPY-DEBUG] ❌ 剪贴板写入失败:', String(result?.reason || 'unknown'), result?.detail ? String(result.detail).slice(0, 200) : '');
+            return result || { ok: false, reason: 'unknown', count: 0 };
+        } catch (error) {
+            dlog('error', '[COPY-DEBUG] ❌ 剪贴板 IPC 异常:', error?.message || error);
+            return { ok: false, reason: 'ipc-error', count: 0 };
+        }
     }
 
     async function copyLocalStickerFile(stickerPathOrPaths) {
@@ -5716,35 +6155,68 @@ export function createLocalStickerController(options = {}) {
             const composer = findMessageComposer();
             if (!composer) { clearBatch(); return; }
             if (!composer.contains(event.target)) { clearBatch(); return; }
-            // 用宽选择器覆盖拖入的消息图（可能只有 data-url / msg-img[data]，不一定有 data-sticker-path）
-            const imgs = Array.from(composer.querySelectorAll(
-                'msg-img[data], img[data-sticker-injected], [data-local-path], [data-sticker-path], img[data-url]'
-            ));
+            // 用宽选择器覆盖输入框里所有图片（贴纸 / 拖入的消息图 msg-img / img[data-url] 等）：
+            // 早期只认特定 data 属性，拖入的消息图缺属性时会被漏掉 → "全选后拖拽只导出 1 张"
+            const imgs = Array.from(composer.querySelectorAll('img, msg-img'));
             if (imgs.length < 2) { clearBatch(); return; }
             const sel = document.getSelection?.();
             const r = sel?.rangeCount ? sel.getRangeAt(0) : null;
-            if (!r || r.collapsed) { clearBatch(); return; }
-            const batch = [];
+            const batchSet = new Set();
             let count = 0;
-            for (const img of imgs) {
-                if (r.intersectsNode && r.intersectsNode(img)) {
-                    count++;
-                    const p = resolveLocalStickerPathFromElement(img);
-                    if (p && isLocalStickerPath(p) && !batch.includes(p)) batch.push(p);
+            if (r) {
+                for (const img of imgs) {
+                    if (r.intersectsNode && r.intersectsNode(img)) {
+                        count++;
+                        const p = resolveLocalStickerPathFromElement(img);
+                        if (p && isLocalStickerPath(p)) batchSet.add(p);
+                    }
                 }
             }
-            if (count >= 2 && batch.length >= 2) {
-                _pendingDragBatch = batch;
+            // 兼容"点击多选/全选（DOM 选区可能被折叠）"：补充收集编辑器"选中态"widget 里的贴纸
+            if (batchSet.size < 2) {
+                try {
+                    const wrappers = Array.from(composer.querySelectorAll(
+                        '.ck-widget_selected, .ck-widget_wrapper_selected, .ProseMirror-selectednode, .selectednode, [data-selected]'
+                    ));
+                    for (const el of wrappers) {
+                        const imgs2 = el.matches?.('img, msg-img, [data-local-path], [data-sticker-path]')
+                            ? [el]
+                            : Array.from(el.querySelectorAll?.('img, msg-img, [data-local-path], [data-sticker-path]') || []);
+                        for (const img of imgs2) {
+                            const p = resolveLocalStickerPathFromElement(img);
+                            if (p && isLocalStickerPath(p)) batchSet.add(p);
+                        }
+                    }
+                    if (batchSet.size >= 2) count = batchSet.size;
+                } catch { /* ignore */ }
+            }
+            if (count >= 2 && batchSet.size >= 2) {
+                _pendingDragBatch = Array.from(batchSet);
                 _pendingDragBatchAt = Date.now();
-                dlog('info', '[COPY-DEBUG] 🏷️ 拖前多选采样成功（', batch.length, '）张');
+                dlog('info', '[COPY-DEBUG] 🏷️ 拖前多选采样成功（', batchSet.size, '）张');
             } else {
                 clearBatch();
             }
         } catch { clearBatch(); }
     }
 
+    // 判断是否为"未打标的 data: URL 贴纸"（刚插入、data-sticker-path 标记还没 flush），
+    // 用于拖拽导出的保守兜底：只有这种 img 才可能按"最近插入路径"导出。
+    function isUnboundDataUrlPic(el) {
+        try {
+            if (!(el instanceof Element)) return false;
+            if (el.hasAttribute?.('data-sticker-path') || el.hasAttribute?.('data-local-path')) return false;
+            const dataUrl = String(el.getAttribute?.('data-url') || '').trim();
+            const src = String(el.getAttribute?.('src') || '').trim();
+            if (!dataUrl.startsWith('data:')) return false;
+            if (!src.startsWith('data:')) return false;
+            return true;
+        } catch { return false; }
+    }
+
     // 拖拽贴纸到桌面/其他窗口 = 导出真实文件（Electron 主进程 startDrag 多文件）
     let _lastDragAttemptAtMs = 0;
+    let _lastDragAttemptPath = ''; // 去重按"同一目标路径"判断，连续拖不同图片不被误吞
     function handleStickerDragStart(event) {
         try {
             const composer = findMessageComposer();
@@ -5756,10 +6228,28 @@ export function createLocalStickerController(options = {}) {
             if (typeof bridge?.exportLocalStickerFiles !== 'function') return;
             // 精确反查被拖的那张贴纸路径（宽选择器覆盖：贴纸 img / 拖入的消息图 msg-img / img[data-url]）
             const dragImg = targetEl.closest?.(
-                'img.editor-el__pic, img[data-sticker-path], img[data-local-path], img[data-url], msg-img[data], [data-local-path]'
+                'img.editor-el__pic, img[data-sticker-path], img[data-local-path], img[data-url], img[src*="appimg"], msg-img, msg-img[data], [data-local-path]'
             );
-            const exactPath = dragImg ? resolveLocalStickerPathFromElement(dragImg) : '';
-            if (!exactPath || !isLocalStickerPath(exactPath)) return;
+            let exactPath = dragImg ? resolveLocalStickerPathFromElement(dragImg) : '';
+            // 贴纸刚插入、data-sticker-path 标记还没 flush 时路径会解不出 → 保守兜底：
+            // 仅当（被拖的是未打标的 data: URL 贴纸）且（最近恰好只插入过 1 张贴纸）时，
+            // 按最近插入路径导出；存在多张歧义时宁可停在原样也不导错文件。
+            if (!exactPath && dragImg && isUnboundDataUrlPic(dragImg)) {
+                const recent = recentInsertedStickerPaths();
+                if (recent.length === 1) exactPath = recent[0];
+            }
+            if (!exactPath || !isLocalStickerPath(exactPath)) {
+                // 诊断：拖拽导出中止时打印参数，便于下次测试定位
+                dlog('error', '[COPY-DEBUG] ❌ 拖拽导出中止：路径无法解析', {
+                    tag: dragImg?.tagName || '',
+                    marked: dragImg?.hasAttribute?.('data-sticker-path') || false,
+                    dataUrl: String(dragImg?.getAttribute?.('data-url') || '').slice(0, 50),
+                    src: String(dragImg?.getAttribute?.('src') || '').slice(0, 70),
+                    recentCount: recentInsertedStickerPaths().length,
+                    target: String(targetEl.tagName || '')
+                });
+                return;
+            }
             // === 批量选中检测 ===
             // 只有编辑器层面确实选中了多张贴纸（widget 带选中 class）才整组导出；
             // 否则恒为被拖的那张。不能靠 document 选区（拖拽时总是横跨所有图片）。
@@ -5769,13 +6259,12 @@ export function createLocalStickerController(options = {}) {
             if (_pendingDragBatch && Array.isArray(_pendingDragBatch)
                 && _pendingDragBatch.length > 1
                 && _pendingDragBatch.includes(exactPath)
-                && (Date.now() - _pendingDragBatchAt) < 2000) {
+                && (Date.now() - _pendingDragBatchAt) < 6000) {
                 // 存在性校验：batch 里的路径必须仍在输入框 DOM（防止删掉贴纸后旧缓存残留，
-                // 仍拖出历史贴纸的"后遗症"）
+                // 仍拖出历史贴纸的"后遗症"）。选择器取全部图片元素，避免只认 data 属性
+                // 而漏掉"拖入的消息图"（它们可能只有 src=appimg:// 没有 data 属性）
                 const stillPaths = new Set();
-                composer.querySelectorAll(
-                    'img[data-sticker-path], img[data-local-path], img[data-url], msg-img[data]'
-                ).forEach(el => {
+                composer.querySelectorAll('img, msg-img').forEach(el => {
                     const p = resolveLocalStickerPathFromElement(el);
                     if (p) stillPaths.add(p);
                 });
@@ -5821,10 +6310,12 @@ export function createLocalStickerController(options = {}) {
                 }
             }
             _pendingDragBatch = null;
-            // 去重锁：QQ 编辑器渲染时可能对一次拖拽重复触发 dragstart，800ms 内只发一次
+            // 去重锁：QQ 编辑器渲染时可能对一次拖拽重复触发 dragstart——只对"同一路径"去重，
+            // 连续拖拽不同图片不被误吞（否则"拖第 1 张后 800ms 内拖第 2 张"会无反应）
             const nowMs = Date.now();
-            if (nowMs - _lastDragAttemptAtMs < 800) return;
+            if (nowMs - _lastDragAttemptAtMs < 800 && exactPath === _lastDragAttemptPath) return;
             _lastDragAttemptAtMs = nowMs;
+            _lastDragAttemptPath = exactPath;
             if (event.dataTransfer) {
                 try { event.dataTransfer.effectAllowed = 'copy'; } catch { /* ignore */ }
             }
@@ -5855,167 +6346,91 @@ export function createLocalStickerController(options = {}) {
     // data: URL 贴纸只显示单张、左右键无效，而且没有可用的原生调用可注入完整列表。
     // 改成自建全屏查看器：直接克隆输入框里同一张 img（保留 GIF 动画/正是所见），
     // ←/→ 切换、ESC/点击/双击关闭，纯 DOM 实现不依赖 QQ 内部机制。
-    let stickerLightbox = null;
-    function closeStickerLightbox() {
-        if (!stickerLightbox) return;
-        stickerLightbox.remove();
-        stickerLightbox = null;
-    }
-    function openStickerLightbox(entries, startIndex) {
-        closeStickerLightbox();
-        const list = Array.from(entries);
-        let selected = Math.max(0, Math.min(startIndex, list.length - 1));
-        let zoom = 1;
-        let rotation = 0;
-        const layer = document.createElement('div');
-        layer.className = 'qls-sticker-lightbox';
-        layer.style.cssText = [
-            'position:fixed',
-            'inset:0',
-            'z-index:2147483646',
-            'display:flex',
-            'flex-direction:column',
-            'align-items:stretch',
-            'justify-content:space-between',
-            'background:rgba(0,0,0,.92)',
-            'font:13px/1.5 "Microsoft YaHei UI","Microsoft YaHei",sans-serif',
-            'user-select:none'
-        ].join(';');
-        const topbar = document.createElement('div');
-        topbar.style.cssText = 'display:flex;align-items:center;gap:10px;padding:10px 16px;color:rgba(255,255,255,.85);flex:none;';
-        const box = document.createElement('div');
-        box.style.cssText = 'flex:1 1 auto;min-height:0;overflow:auto;display:grid;place-items:center;position:relative;';
-        const meta = document.createElement('div');
-        const hint = document.createElement('div');
-        hint.style.cssText = 'color:rgba(255,255,255,.45);font-size:12px;';
-        const applyTransform = img => {
-            if (img) {
-                img.style.transform = `scale(${zoom}) rotate(${rotation}deg)`;
-                img.style.zIndex = '0';
-            }
-        };
-        const render = () => {
-            box.replaceChildren();
-            const entry = list[selected];
-            if (!entry) return;
-            const origin = entry.img || entry.clone;
-            let clone = null;
-            if (origin && origin.nodeType === 1) {
-                clone = origin.cloneNode(true);
-            }
-            if (clone) {
-                clone.removeAttribute('style');
-                clone.removeAttribute('width');
-                clone.removeAttribute('height');
-                clone.style.cssText = 'max-width:88vw;max-height:80vh;width:auto;height:auto;object-fit:contain;transform-origin:center center;transition:transform .15s ease;cursor:zoom-in;';
-                box.appendChild(clone);
-                applyTransform(clone);
-                // 点击图片：切换 1x <-> 2x（再按 Ctrl+滚轮 精细缩放）
-                clone.addEventListener('click', e => {
+    // 查看器实现已抽离到 local-sticker/lightbox.js（createStickerLightbox 工厂，
+    // 右键菜单通过 onContextMenu 回调注入，见 showStickerLightboxContextMenu）。
+    let stickerLightbox = createStickerLightbox({
+        onContextMenu: (x, y, entry) => showStickerLightboxContextMenu(x, y, entry)
+    });
+    const openStickerLightbox = (entries, startIndex) => stickerLightbox.open(entries, startIndex);
+    const closeStickerLightbox = () => stickerLightbox.close();
+    const handleLightboxKeydown = event => stickerLightbox.handleKeydown(event);
+    // 查看器右键菜单：复制 / 另存为 / 添加到贴纸（顺序固定，无批量选图）
+    function showStickerLightboxContextMenu(x, y, entry) {
+        try {
+            document.getElementById('qlsb-lightbox-menu')?.remove();
+            const themeBg = 'var(--bg_top_light, var(--background-05, #ffffff))';
+            const themeFg = 'var(--text-primary, var(--text-01, #1f2329))';
+            const themeBorder = 'var(--border-level-1-color, rgba(127,127,127,.18))';
+            const menu = document.createElement('div');
+            menu.id = 'qlsb-lightbox-menu';
+            menu.style.cssText = `position:fixed;z-index:2147483647;min-width:152px;padding:4px 0;background:${themeBg};border:1px solid ${themeBorder};border-radius:6px;box-shadow:0 6px 20px rgba(0,0,0,.24);font:13px/1.4 "Microsoft YaHei UI","Microsoft YaHei",sans-serif;color:${themeFg};user-select:none;`;
+            const mk = (text, onClick) => {
+                const d = document.createElement('div');
+                d.style.cssText = 'display:block;padding:7px 14px;cursor:pointer;white-space:nowrap;';
+                d.textContent = text;
+                d.addEventListener('mouseenter', () => { d.style.background = 'rgba(18,183,245,.12)'; });
+                d.addEventListener('mouseleave', () => { d.style.background = ''; });
+                d.addEventListener('click', e => {
+                    e.preventDefault();
                     e.stopPropagation();
-                    zoom = zoom > 1 ? 1 : 2;
-                    applyTransform(clone);
-                    updateHint();
+                    menu.remove();
+                    try { onClick(); } catch (err) { dlog('error', '❌ 查看器菜单动作异常:', err?.message || err); }
                 });
-                clone.addEventListener('dblclick', e => {
-                    e.stopPropagation();
-                    close();
-                });
-            } else {
-                const holder = document.createElement('div');
-                holder.textContent = String(entry.path || '').split(/[\\/]/).pop() || '（无法预览）';
-                holder.style.cssText = 'color:rgba(255,255,255,.8);';
-                box.appendChild(holder);
-            }
-            const name = String(entry.path || '').split(/[\\/]/).pop() || '';
-            meta.textContent = `第 ${selected + 1} / ${list.length} 张${name ? '　·　' + name : ''}`;
-            updateHint();
-        };
-        const updateHint = () => {
-            hint.textContent = zoom > 1
-                ? `已放大 ${Math.round(zoom * 100)}% · Ctrl+滚轮缩放 · 滚轮切换 · R 旋转 · 0 还原 · ESC/双击 关闭`
-                : '←/→ 上一张/下一张 · 滚轮切换 · 点击图片放大 · Ctrl+滚轮缩放 · R 旋转 · ESC 关闭';
-        };
-        const step = delta => {
-            selected = (selected + delta + list.length) % list.length;
-            zoom = 1;
-            rotation = 0;
-            render();
-        };
-        const zoomBy = factor => {
-            zoom = Math.max(0.25, Math.min(8, zoom * factor));
-            const img = box.querySelector('img');
-            if (img) applyTransform(img);
-            updateHint();
-        };
-        const rotateBy = deg => {
-            rotation = (rotation + deg) % 360;
-            const img = box.querySelector('img');
-            if (img) applyTransform(img);
-            updateHint();
-        };
-        const close = () => closeStickerLightbox();
-        render();
-        topbar.append(meta);
-        layer.appendChild(topbar);
-        layer.appendChild(box);
-        const bottombar = document.createElement('div');
-        bottombar.style.cssText = 'display:flex;align-items:center;justify-content:center;padding:10px 16px;flex:none;';
-        bottombar.appendChild(hint);
-        layer.appendChild(bottombar);
-        layer.addEventListener('click', close);
-        box.addEventListener('click', e => e.stopPropagation());
-        layer.addEventListener('wheel', e => {
-            e.preventDefault();
-            if (e.ctrlKey) {
-                zoomBy(e.deltaY > 0 ? 0.9 : 1.1);
-            } else {
-                step(e.deltaY > 0 ? 1 : -1);
-            }
-        }, { passive: false });
-        document.body.appendChild(layer);
-        stickerLightbox = layer; // 存图层元素（close 时 .remove() 用）
-        stickerLightbox.step = step;
-        stickerLightbox.zoomBy = zoomBy;
-        stickerLightbox.rotateBy = rotateBy;
-        stickerLightbox.reset = () => { zoom = 1; rotation = 0; render(); };
-        stickerLightbox.close = close;
-        dlog('info', '[VIEWER-DEBUG] 🖼️ 打开本地贴纸查看器:', {
-            count: list.length,
-            index: selected,
-            hit: list[selected] ? String(list[selected].path).split(/[\\/]/).pop() : '',
-            files: list.map(e => String(e.path).split(/[\\/]/).pop())
-        });
-    }
-    function handleLightboxKeydown(event) {
-        if (!stickerLightbox) return;
-        const key = event.key;
-        // 查看器打开时，屏蔽 QQ 的全局快捷键（如 ← 切窗口），不冒泡
-        if (event.key === 'Escape' || key === 'ArrowLeft' || key === 'ArrowRight' ||
-            key === 'ArrowUp' || key === 'ArrowDown' || key === '+' || key === '-' ||
-            key === '=' || key === '_' || key === '0' || key === 'r' || key === 'R') {
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation?.();
+                return d;
+            };
+            const path = String(entry.path || '').trim();
+            menu.append(
+                mk('复制', () => {
+                    if (!path) return;
+                    copyLocalStickerFileWithResult(path).then(r => {
+                        showMsgToast(r?.ok === true ? '已复制原图到剪贴板' : `复制失败：${r?.reason || '未知原因'}`, r?.ok !== true);
+                    }).catch(() => showMsgToast('复制失败', true));
+                }),
+                mk('另存为', () => {
+                    if (!path) return;
+                    const bridge = getBridge();
+                    if (typeof bridge?.saveLocalStickerFileAs !== 'function') { showMsgToast('另存为接口不可用', true); return; }
+                    bridge.saveLocalStickerFileAs({ path }).then(r => {
+                        if (r?.ok !== true) showMsgToast(`另存为失败：${r?.reason || '未知原因'}`, true);
+                    }).catch(() => showMsgToast('另存为失败', true));
+                }),
+                mk('添加到贴纸', () => {
+                    if (!path) return;
+                    openAddToStickerDialog({ imagePath: path, imageUrl: '' }, entry.img || null);
+                })
+            );
+            const vw = window.innerWidth || document.documentElement.clientWidth || 800;
+            const vh = window.innerHeight || document.documentElement.clientHeight || 600;
+            const rect = { width: 152, height: menu.offsetHeight || 112 };
+            let posX = x || 0;
+            let posY = y || 0;
+            if (posX + rect.width > vw - 8) posX = Math.max(8, vw - rect.width - 8);
+            if (posY + rect.height > vh - 8) posY = Math.max(8, vh - rect.height - 8);
+            menu.style.left = `${posX}px`;
+            menu.style.top = `${posY}px`;
+            document.body.appendChild(menu);
+            const close = ev => {
+                if (!menu.contains(ev.target)) {
+                    try { menu.remove(); } catch {}
+                    document.removeEventListener('mousedown', close, true);
+                }
+            };
+            setTimeout(() => document.addEventListener('mousedown', close, true), 0);
+        } catch (err) {
+            dlog('error', '❌ 查看器右键菜单异常:', err?.message || err);
         }
-        if (key === 'ArrowRight' || key === 'ArrowDown') { stickerLightbox.step(1); return; }
-        if (key === 'ArrowLeft' || key === 'ArrowUp') { stickerLightbox.step(-1); return; }
-        if (key === '+' || key === '=') { stickerLightbox.zoomBy(1.25); return; }
-        if (key === '-' || key === '_') { stickerLightbox.zoomBy(0.8); return; }
-        if (key === '0') { stickerLightbox.reset?.(); return; }
-        if (key === 'r' || key === 'R') { stickerLightbox.rotateBy(90); return; }
-        if (key === 'Escape') { stickerLightbox.close(); }
     }
     function handleComposerStickerViewerOpen(event) {
         try {
-            // 开关：默认关闭（未开启时保留 QQ 自带图片播放器的原始行为）
-            if (getConfig().viewerEnabled !== true) return;
+            // 双击输入框里的本地贴纸 → 我们的全屏查看器（左右切换 / 缩放 / 旋转）。
+            // 不再受"图片查看器"开关限制：该开关只负责本地贴纸管理面板的查看方式，
+            // 输入框贴纸双击始终走我们的查看器（解析不到本地路径时自动交还 QQ）。
             const composer = findMessageComposer();
             if (!composer) return;
             const targetEl = event.target instanceof Element ? event.target : null;
             if (!targetEl || !composer.contains(targetEl)) return;
             const hitEl = targetEl.closest?.(
-                'msg-img[data], img.editor-el__pic, img[data-sticker-path], img[data-local-path], img[data-url], img[src*="appimg"], img.editor-el__pic img'
+                'msg-img, msg-img[data], img.editor-el__pic, img[data-sticker-path], img[data-local-path], img[data-url], img[src*="appimg"], img.editor-el__pic img'
             );
             if (!hitEl) return;
             const hitPath = resolveLocalStickerPathFromElement(hitEl);
@@ -6024,13 +6439,16 @@ export function createLocalStickerController(options = {}) {
             if (/\.(webm|mp4|mov)$/i.test(hitPath)) return;
             // 收集输入框内所有可解析本地路径的图片（DOM 顺序）
             const allEls = Array.from(composer.querySelectorAll(
-                'msg-img[data], img.editor-el__pic, img[data-sticker-path], img[data-local-path], img[data-url], img[src*="appimg"]'
+                'msg-img, msg-img[data], img.editor-el__pic, img[data-sticker-path], img[data-local-path], img[data-url], img[src*="appimg"]'
             ));
             const entries = [];
+            const seenPaths = new Set();
             let hitIndex = -1;
             for (const el of allEls) {
                 const p = resolveLocalStickerPathFromElement(el);
                 if (!p || !isLocalStickerPath(p)) continue;
+                if (seenPaths.has(p)) continue; // msg-img 与其内层 img 会命中两次 → 按路径去重
+                seenPaths.add(p);
                 const isHit = el === hitEl
                     || (el.contains ? el.contains(hitEl) : false)
                     || (hitEl.contains ? hitEl.contains(el) : false);
@@ -6100,6 +6518,9 @@ export function createLocalStickerController(options = {}) {
         document.addEventListener('compositionupdate', handleComposerComposition, true);
         document.addEventListener('compositionend', handleComposerInput, true);
         document.addEventListener('keydown', handleComposerKeydown, true);
+        // 粘贴 / 删除 兜底触发备注索引（QQ 编辑器部分场景不派发标准 input 事件）
+        document.addEventListener('paste', handleComposerPaste, true);
+        document.addEventListener('keyup', handleComposerKeyup, true);
         // 双击输入框贴纸 → 全屏查看器左右切换（BUG3）
         document.addEventListener('keydown', handleLightboxKeydown, true);
         document.addEventListener('dblclick', handleComposerStickerViewerOpen, true);
@@ -6110,6 +6531,10 @@ export function createLocalStickerController(options = {}) {
             }
         }, true);
         document.addEventListener('contextmenu', handleChatMessageImageContextMenu, true);
+        // 折叠消息里右键"添加到贴纸"防"点击无反应/立即消失"：document 捕获级兜底触发（见 handleAddToStickerMenuCapture）
+        document.addEventListener('pointerdown', handleAddToStickerMenuCapture, true);
+        document.addEventListener('mousedown', handleAddToStickerMenuCapture, true);
+        document.addEventListener('click', handleAddToStickerMenuCapture, true);
         // ✅ 复制输入框内本地贴纸：QQ 默认复制 data: URL 会报"文件不存在"，改为写入真实文件。
         // keydown 拦截优先（QQ 在 Ctrl+C 的 keydown 流程就可能弹"文件不存在"），copy 事件兜底。
         // （原生对比测试已结束：QQ 原生不支持拖拽出文件/复制贴纸，必须由本插件接管。）
@@ -6120,9 +6545,81 @@ export function createLocalStickerController(options = {}) {
         document.addEventListener('copy', handleMessageCopy, true);
         // 拖拽贴纸到桌面/其他窗口 → 导出真实文件
         document.addEventListener('dragstart', handleStickerDragStart, true);
+        // ✅ 消息原图"展开即自动确认/下载"：折叠消息/聊天记录图片插入 DOM 的瞬间，
+        // 自动批量统计"已存在/待下载"并入队补齐，避免"等右键/复制时才开始"拖垮操作。
+        // 节流 600ms；已确认路径 5 分钟缓存防重复（见 runMessageOriginalsAutoCheck）。
+        // 自动下载原图已禁用（原因见 ORIG_AUTO_DOWNLOAD_DISABLED 注释）→ 不再挂图片插入观察器
+        if (ORIG_AUTO_DOWNLOAD_DISABLED) { dlog('log', '自动下载原图已禁用（原因见 ORIG_AUTO_DOWNLOAD_DISABLED 注释）'); } else try {
+            let origScanTimer = 0;
+            const pendingImgs = [];
+            const origObserver = new MutationObserver((muts) => {
+                try {
+                    let anyImg = false;
+                    for (const m of muts) {
+                        if (m.type !== 'childList') continue;
+                        const added = m.addedNodes;
+                        for (let i = 0; i < (added?.length || 0); i++) {
+                            const n = added[i];
+                            if (!(n instanceof Element)) continue;
+                            if (n.matches?.('img, msg-img')) { anyImg = true; pendingImgs.push(n); }
+                            else if (n.querySelectorAll && n.querySelectorAll('img, msg-img').length) {
+                                anyImg = true;
+                                n.querySelectorAll('img, msg-img').forEach(el => pendingImgs.push(el));
+                            }
+                        }
+                        if (anyImg) break;
+                    }
+                    if (!anyImg) return;
+                    window.clearTimeout(origScanTimer);
+                    origScanTimer = window.setTimeout(() => {
+                        try {
+                            const cfg = getConfig();
+                            if (cfg.ensureOriginalOnCopy === false) return;
+                            const seen = new Set();
+                            const containers = new Set();
+                            for (const im of pendingImgs) {
+                                if (!im.isConnected) continue;
+                                // 排除：我们的贴纸面板 / 全屏查看器 / 输入框里的贴纸图
+                                if (root && root.contains(im)) continue;
+                                if (stickerLightbox && stickerLightbox.isOpen() && stickerLightbox.contains(im)) continue;
+                                const inComposer = (() => {
+                                    try { return im.closest?.('.qq-msg-editor, .editor-root, .qlsb-composer, [class*="editor-el"]') != null; } catch { return false; }
+                                })();
+                                if (inComposer) continue;
+                                const container = findMsgImageContainer(im);
+                                if (container && !seen.has(container)) { seen.add(container); containers.add(container); }
+                            }
+                            pendingImgs.length = 0;
+                            for (const c of containers) {
+                                const entries = collectMsgImgEntries(c);
+                                runMessageOriginalsAutoCheck(entries);
+                            }
+                        } catch { /* ignore */ }
+                    }, 600);
+                } catch { /* ignore */ }
+            });
+            try { origObserver.observe(document.body, { childList: true, subtree: true }); } catch { /* ignore */ }
+        } catch { /* ignore */ }
+        // 原图目录落盘监听：QQ 自行下载原图（如双击查看大图）后立刻写日志，便于对照捕获
+        try {
+            const dWatchBridge = getBridge();
+            if (typeof dWatchBridge?.onImageDirCreated === 'function') {
+                dWatchBridge.onImageDirCreated((payload) => {
+                    try {
+                        const files = (payload && payload.files) || [];
+                        if (files.length) {
+                            dlog('info', '🔎 检测到原图目录落盘:', String(payload.dir || ''), '→', files.slice(0, 6).join(','));
+                        }
+                    } catch { /* ignore */ }
+                });
+            }
+        } catch { /* ignore */ }
         // 拖前多选采样：mousedown 捕获阶段（早于 QQ 的 ProseMirror 重置选区，也早于 pointerdown），
         // 在全选状态下按住图片时，QQ 会在 mousedown 处理里清空选区，必须在此前采样
         document.addEventListener('mousedown', handleStickerDragPrep, true);
+        // ✅ 消息图片批量导出（右键触发）：聊天窗口/折叠消息记录里对图片右键，
+        // 右键菜单注入「批量选图」项 → 进入批量选择 → 复制或拖拽导出原图。
+        // （曾用右下角常驻悬浮按钮，会遮挡贴纸面板/在非聊天窗口乱弹，已改为统一右键触发。）
         // ✅ 关键修复：install 时预加载 store 数据填充 stickerKeywordIndex
         // 否则用户打字筛选时索引为空（store 还没加载），找不到任何匹配 → 候选栏不弹
         try {

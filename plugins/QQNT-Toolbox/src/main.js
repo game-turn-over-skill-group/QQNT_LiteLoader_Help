@@ -7,6 +7,7 @@ const {
     Menu,
     MenuItem,
     nativeImage,
+    net,
     powerSaveBlocker,
     protocol,
     screen,
@@ -97,6 +98,7 @@ const {
     rememberRecentSticker,
     removeRecentSticker,
     renameLocalSticker,
+    renameLocalStickerPack,
     resolveLocalStickerPath,
     scanLocalStickerPacks,
     updateLocalStickerOrder,
@@ -244,6 +246,7 @@ const {
     CHANNEL_UPDATE_LOCAL_STICKER_ORDER,
     CHANNEL_MOVE_LOCAL_STICKER_TO_PACK,
     CHANNEL_RENAME_LOCAL_STICKER,
+    CHANNEL_RENAME_LOCAL_STICKER_PACK,
     CHANNEL_REMOVE_LOCAL_STICKER_FROM_RECENT,
     CHANNEL_CLEAR_LOCAL_STICKER_RECENT,
     CHANNEL_READ_LOCAL_STICKER_BLOB,
@@ -402,9 +405,13 @@ const DEFAULT_CONFIG = {
         alwaysShowReloadOption: false,
         suggestionEnabled: true,
         viewerEnabled: false,
+        msgBatchSelectEnabled: true,
         telegramBotToken: '',
         ffmpegPath: '',
-        tgsToGifPath: ''
+        tgsToGifPath: '',
+        // 本地贴纸调试日志：开关（默认开）与级别（'info' 全写 / 'error' 只写错误）
+        debugLogEnabled: true,
+        debugLogLevel: 'error'
     },
     voiceMessage: {
         enabled: false,
@@ -612,6 +619,12 @@ let pluginUpdater = null;
 let automaticUpdateTimer = null;
 let messageImageRendererScriptPromise = null;
 let messageImageLibrary = null;
+
+// ================================================================
+// 调试 / 诊断 / 目录 / 更新器工具
+// 含调试开关、诊断日志、插件数据目录、本地贴纸目录、更新检查、
+// LiteLoader 版本、窗口路由判断、诊断环境汇总等。
+// ================================================================
 
 function isDebugEnabled() {
     return process.env.QQNT_TOOLBOX_DEBUG === '1' || configCache?.debug?.enabled === true;
@@ -1257,6 +1270,11 @@ function getPreventRecallStagingDir(accountUin) {
     return directory ? path.join(directory, 'staging') : '';
 }
 
+// ================================================================
+// 配置系统（读取 / 保存 / 合并 / 归一化 / 访问器）
+// 负责 config.json 的加载与保存、配置合并与迁移、归一化，
+// 以及各功能的配置读取访问器（贴纸 / 语音 / 撤回 / 娱乐等）。
+// ================================================================
 function getConfigPath() {
     return path.join(getPluginDataDir(), 'config.json');
 }
@@ -1630,6 +1648,11 @@ function isAntiRecallBackgroundActive(config = getConfig()) {
     );
 }
 
+// ================================================================
+// 撤回保护 / 防撤回与防撤回保底相关（撤回状态、保底下载、账号缓存等）
+// 负责撤回消息的缓存记录、图片/文件本地化、防撤回保底下载队列，
+// 以及 Mac 合盖保底等运行时代理。
+// ================================================================
 function getMacClosedLidHelper() {
     if (!antiRecallPowerState.helper) {
         antiRecallPowerState.helper = new MacClosedLidHelper();
@@ -3001,6 +3024,10 @@ function broadcastConfigChanged() {
     }
 }
 
+// ================================================================
+// 表情回应 / 本地贴纸（主进程端）
+// 表情回应目录、本地贴纸的存储加载/配置/发送/管理（含 IPC 转发）。
+// ================================================================
 function getReactionEmojiCatalog() {
     const messageTweaks = getConfig().messageTweaks;
     if (messageTweaks.removeReactionLimit !== true) {
@@ -3469,6 +3496,26 @@ async function renameConfiguredLocalSticker(payload, browserWindow) {
             force: true,
             browserWindow,
             accountUin: normalizeUin(payload?.accountUin)
+        })
+    };
+}
+
+async function renameConfiguredLocalStickerPack(packPath, newName, browserWindow, hintUin = '') {
+    const config = await getEffectiveLocalStickerConfigForWindow(browserWindow, hintUin);
+    if (!config.enabled || !config.path) {
+        return { ok: false, reason: 'disabled' };
+    }
+    const result = await renameLocalStickerPack(config.path, packPath, newName);
+    if (!result.ok) {
+        return result;
+    }
+    invalidateLocalStickerCache();
+    return {
+        ...result,
+        store: await loadLocalStickerStore({
+            force: true,
+            browserWindow,
+            accountUin: hintUin
         })
     };
 }
@@ -4076,6 +4123,11 @@ async function loadMessageImageRenderer(webContents) {
     }
 }
 
+// ================================================================
+// 配置 IPC 注册（主进程端 IPC 处理器）
+// 注册所有渲染进程可调用的 IPC 通道，转发各功能动作（贴纸 / 撤回 /
+// 媒体 / 文件修复 / 语音 / 重复发送等）。这是 main.js 最大的一个段。
+// ================================================================
 function installConfigIpc() {
     if (globalThis.__qqntToolboxConfigIpcInstalled) {
         return;
@@ -4470,6 +4522,14 @@ function installConfigIpc() {
             BrowserWindow.fromWebContents(event.sender)
         )
     );
+    ipcMain.handle(CHANNEL_RENAME_LOCAL_STICKER_PACK, (event, packPath, newName, hintUin) =>
+        renameConfiguredLocalStickerPack(
+            packPath,
+            newName,
+            BrowserWindow.fromWebContents(event.sender),
+            hintUin
+        )
+    );
     ipcMain.handle(CHANNEL_REMOVE_LOCAL_STICKER_FROM_RECENT, (event, filePath, hintUin) =>
         removeConfiguredLocalStickerFromRecent(
             filePath,
@@ -4629,24 +4689,291 @@ function installConfigIpc() {
                 });
         });
     }
+    // 统一把"可能存在的图片路径"解析成真实存在的文件列表（复制/拖拽共用）。
+    // 消息图路径经常只存在 Thumb 或 Ori 其中一个目录：
+    // 复制/拖拽要求的是【原图】，所以这里对每个路径强制：原图(Ori) 优先，
+    // 仅当 Ori 确实不存在（如消息记录里原图还没下载完）才退回缩略图(Thumb)。
+    function resolveExistingImageFiles(paths) {
+        // QQ 缩略图文件名带 _0 后缀（xxx_0.jpg），原图叫 xxx.jpg：去掉 _0 数字后缀生成原图候选
+        const stripThumbSuffix = v => {
+            try {
+                const base = path.basename(v);
+                const dir = path.dirname(v);
+                const m = base.match(/^(.*?)_(\d+)(\.[^.]+)$/);
+                return m ? path.join(dir, m[1] + m[3]) : v;
+            } catch { return v; }
+        };
+        const seen = new Set();
+        const out = [];
+        for (const raw of paths) {
+            const resolved = path.resolve(String(raw || '').trim());
+            const variants = [];
+            try {
+                const segs = resolved.split(path.sep);
+                const thumbIdx = segs.findIndex(seg => /^thumb$/i.test(seg));
+                const oriIdx = segs.findIndex(seg => /^ori$/i.test(seg));
+                if (thumbIdx >= 0) {
+                    // 输入是 Thumb（可能带 _0）：优先 Ori（去 _0 后缀），再退原 Thumb / 去后缀 Thumb
+                    const segsOri = segs.slice();
+                    segsOri[thumbIdx] = 'Ori';
+                    const oriWithSuffix = segsOri.join(path.sep);
+                    const oriStripped = stripThumbSuffix(oriWithSuffix);
+                    variants.push(oriStripped);
+                    if (oriStripped !== oriWithSuffix) variants.push(oriWithSuffix);
+                    variants.push(resolved);
+                    const thumbStripped = stripThumbSuffix(resolved);
+                    if (thumbStripped !== resolved) variants.push(thumbStripped);
+                } else if (oriIdx >= 0) {
+                    // 输入已是 Ori：先试去 _0 后缀（原图），再原样 Ori，最后 Thumb 兜底
+                    const oriStripped = stripThumbSuffix(resolved);
+                    variants.push(oriStripped);
+                    if (oriStripped !== resolved) variants.push(resolved);
+                    const segsThumb = segs.slice();
+                    segsThumb[oriIdx] = 'Thumb';
+                    const thumbPath = segsThumb.join(path.sep);
+                    variants.push(thumbPath);
+                    const thumbStripped = stripThumbSuffix(thumbPath);
+                    if (thumbStripped !== thumbPath) variants.push(thumbStripped);
+                } else {
+                    variants.push(resolved);
+                }
+            } catch {
+                variants.length = 0;
+                variants.push(resolved);
+            }
+            const uniqVariants = [];
+            for (const v of variants) {
+                if (!uniqVariants.includes(v)) uniqVariants.push(v);
+            }
+            for (const v of uniqVariants) {
+                try {
+                    if (fsSync.statSync(v).isFile()) {
+                        if (!seen.has(v)) { seen.add(v); out.push(v); }
+                        break; // 取排序第一（优先 Ori 原图）的存在变体
+                    }
+                } catch { /* ignore */ }
+            }
+        }
+        return out;
+    }
+    // ============ 图片"另存为"（本地贴纸查看器右键菜单用） ============
+    ipcMain.handle('qqnt-toolbox:save-sticker-image-as', async (event, arg) => {
+        try {
+            const srcRaw = String(arg?.path || '').trim();
+            if (!srcRaw) return { ok: false, reason: 'invalid-path' };
+            const resolved = path.resolve(srcRaw);
+            if (!fsSync.existsSync(resolved) || !fsSync.statSync(resolved).isFile()) {
+                return { ok: false, reason: 'invalid-path' };
+            }
+            const win = BrowserWindow.fromWebContents(event.sender) || BrowserWindow.getFocusedWindow();
+            const ext = (path.extname(resolved) || '.png').replace(/^\./, '').toLowerCase();
+            const result = await dialog.showSaveDialog(win || undefined, {
+                title: '保存图片',
+                defaultPath: path.basename(resolved),
+                filters: [{ name: '图片', extensions: [ext || 'png', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp'] }]
+            });
+            if (result.canceled || !result.filePath) return { ok: false, reason: 'canceled' };
+            await fs.copyFile(resolved, result.filePath);
+            return { ok: true, filePath: result.filePath };
+        } catch (error) {
+            return { ok: false, reason: error?.code || 'save-error', detail: String(error?.message || error) };
+        }
+    });
+    // ============ 确保消息图原图已下载（聊天记录/折叠消息未打开过的图片只剩缩略图） ============
+    // 元素上能拿到的通常是 appimg:// 或 http(s) 的远程图 URL：appimg 转成 https 后由主进程
+    // 请求下载写入 Ori 目录（并去掉 size/w/h 参数尽力取原图）；文件已存在直接返回。
+    // 失败时返回尽量具体的原因（状态码/网络错误），渲染端会写入 debug 日志便于定位。
+    ipcMain.handle('qqnt-toolbox:ensure-image-original', async (_event, arg) => {
+        const originalPath = path.resolve(String(arg?.path || '').trim());
+        let url = String(arg?.url || '').trim();
+        try {
+            if (fsSync.existsSync(originalPath) && fsSync.statSync(originalPath).isFile()) {
+                return { ok: true, existed: true };
+            }
+            if (/^appimg:\/\//i.test(url)) {
+                url = 'https://' + url.replace(/^appimg:\/\//i, '');
+            }
+            if (!/^https?:\/\//i.test(url)) return { ok: false, reason: 'no-url' };
+            // 候选 URL：原样 → 去掉尺寸参数（尽力取原图）
+            const candidates = [url];
+            try {
+                const u = new URL(url);
+                const had = u.searchParams.has('size') || u.searchParams.has('w') || u.searchParams.has('h');
+                u.searchParams.delete('size');
+                u.searchParams.delete('w');
+                u.searchParams.delete('h');
+                const cleaned = u.toString();
+                if (had && cleaned !== url) candidates.push(cleaned);
+            } catch { /* ignore */ }
+            const lastFail = [];
+            for (const cu of candidates) {
+                try {
+                    // 部分 CDN 校验 UA/Referer，给个常规浏览器身份更稳
+                    const resp = await net.fetch(cu, {
+                        redirect: 'follow',
+                        headers: {
+                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+                            'Referer': 'https://im.qq.com/',
+                            'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8'
+                        }
+                    });
+                    if (!resp.ok) { lastFail.push(cu + ' → HTTP ' + resp.status); continue; }
+                    const buf = Buffer.from(await resp.arrayBuffer());
+                    if (!buf.length) { lastFail.push(cu + ' → 空响应'); continue; }
+                    await fs.mkdir(path.dirname(originalPath), { recursive: true });
+                    await fs.writeFile(originalPath, buf);
+                    return { ok: true, existed: false, bytes: buf.length, url: cu };
+                } catch (e) {
+                    lastFail.push(cu + ' → ' + String(e?.message || e).slice(0, 80));
+                }
+            }
+            return { ok: false, reason: 'download-failed', detail: lastFail.join(' | ').slice(0, 400) };
+        } catch (error) {
+            return { ok: false, reason: 'download-error', detail: String(error?.message || error) };
+        }
+    });
+    // ============ 批量检查消息图原图是否已存在本地（供"展开折叠消息即时补原图"统计） ============
+    // 纯本地 stat，很快；返回 { path: exists }。
+    ipcMain.handle('qqnt-toolbox:check-image-originals-exist', async (_event, arg) => {
+        try {
+            const paths = Array.isArray(arg) ? arg.slice(0, 500) : [];
+            const exists = {};
+            for (const p of paths) {
+                let ok = false;
+                try {
+                    const rp = path.resolve(String(p || '').trim());
+                    ok = rp && fsSync.existsSync(rp) && fsSync.statSync(rp).isFile();
+                } catch { ok = false; }
+                exists[p] = !!ok;
+            }
+            return { ok: true, exists };
+        } catch (error) {
+            return { ok: false, reason: String(error?.message || error) };
+        }
+    });
+    // ============ 消息原图下载捕获（诊断用） ============
+    // 1) webRequest：QQ 若走浏览器网络栈加载图片，这里能抓到真实 URL；
+    //    （QQ 聊天图用 appimg:// 内部协议/服务，可能根本不走这里 → 靠 2) 兜底）
+    // 2) 原图目录监视：fs.watch 盯着 Ori 目录，QQ 自行下载原图落盘时立刻可见（最可靠）。
+    const captureNetRing = [];
+    const watchedDirs = new Map();
+    const registerCaptureListeners = (ses) => {
+        try {
+            const isImageLike = u => {
+                try {
+                    if (/^https?:\/\//i.test(u)) {
+                        const m = /^https?:\/\/([^/]+)/i.exec(u);
+                        const host = (m && m[1]) || '';
+                        if (/qpic\.cn$/i.test(host) || /chatimg/i.test(host)
+                            || /pu\.qq\.com|im\.qq\.com|url\.cn|img\.qq\.com/i.test(host)) return true;
+                        return /\.(png|jpe?g|gif|webp|bmp|heic)(\?|$)/i.test(u.split('?')[0]);
+                    }
+                    return false;
+                } catch { return false; }
+            };
+            const pushCapture = (entry) => {
+                try {
+                    captureNetRing.push({ t: Date.now(), ...entry });
+                    if (captureNetRing.length > 300) captureNetRing.splice(0, captureNetRing.length - 300);
+                } catch { /* ignore */ }
+            };
+            ses.webRequest.onBeforeRequest({ urls: ['<all_urls>'] }, (details, callback) => {
+                try {
+                    if (isImageLike(details.url)) pushCapture({ type: 'req', method: details.method || 'GET', url: details.url.slice(0, 320) });
+                } catch { /* ignore */ }
+                callback({});
+            });
+            ses.webRequest.onCompleted({ urls: ['<all_urls>'] }, (details) => {
+                try {
+                    if (isImageLike(details.url)) {
+                        pushCapture({ type: 'done', status: details.statusCode, fromCache: !!details.fromCache, url: details.url.slice(0, 320) });
+                    }
+                } catch { /* ignore */ }
+            });
+            ses.webRequest.onErrorOccurred({ urls: ['<all_urls>'] }, (details) => {
+                try {
+                    if (isImageLike(details.url)) {
+                        pushCapture({ type: 'error', error: String(details.error || '').slice(0, 60), url: details.url.slice(0, 320) });
+                    }
+                } catch { /* ignore */ }
+            });
+        } catch { /* ignore */ }
+    };
+    try { registerCaptureListeners(session.defaultSession); } catch { /* ignore */ }
+    try {
+        app.on('web-contents-created', (_event, wc) => {
+            try { if (wc && wc.session && wc.session !== session.defaultSession) registerCaptureListeners(wc.session); } catch { /* ignore */ }
+        });
+    } catch { /* ignore */ }
+    ipcMain.handle('qqnt-toolbox:get-net-capture', async () => {
+        try { return { ok: true, items: captureNetRing.slice() }; } catch (e) { return { ok: false, reason: String(e?.message || e) }; }
+    });
+    // ---- 原图目录监视：QQ 下载原图落盘时（如双击查看）推送给渲染端 ----
+    ipcMain.handle('qqnt-toolbox:watch-image-dir', (event, arg) => {
+        try {
+            const dir = path.resolve(String(arg && arg.dir ? arg.dir : '').trim());
+            if (!dir) return { ok: false, reason: 'no-dir' };
+            if (watchedDirs.has(dir)) return { ok: true, watching: true };
+            try { fs.mkdirSync(dir, { recursive: true }); } catch { /* ignore */ }
+            let names = [];
+            let timer = 0;
+            const debounce = () => {
+                clearTimeout(timer);
+                timer = setTimeout(() => {
+                    const files = names;
+                    names = [];
+                    if (!files.length) return;
+                    try { event.sender.send('qqnt-toolbox:image-dir-created', { dir, files }); } catch { /* ignore */ }
+                }, 300);
+            };
+            const fsw = fs.watch(dir, (evtype, filename) => {
+                try {
+                    if (evtype === 'rename' || evtype === 'change') {
+                        const name = String(filename || '');
+                        if (/\.(png|jpe?g|gif|webp|bmp|heic)$/i.test(name)) names.push(name);
+                        debounce();
+                    }
+                } catch { /* ignore */ }
+            });
+            // 轮询兜底：Windows 上 fs.watch 的 rename 事件经常不带文件名（null），
+            // 此时事件监听会漏报 → 用周期 readdir 对比差值补上
+            let snapshot = new Set();
+            try { fsSync.readdirSync(dir).forEach(n => snapshot.add(String(n))); } catch { /* ignore */ }
+            const pollTimer = setInterval(() => {
+                try {
+                    const cur = new Set(fsSync.readdirSync(dir).map(n => String(n)));
+                    const added = [];
+                    for (const n of cur) {
+                        if (!snapshot.has(n) && /\.(png|jpe?g|gif|webp|bmp|heic)$/i.test(n)) added.push(n);
+                    }
+                    snapshot = cur;
+                    if (added.length) {
+                        names.push(...added);
+                        debounce();
+                    }
+                } catch { /* ignore */ }
+            }, 2000);
+            const ttlTimer = setTimeout(() => {
+                try { clearInterval(pollTimer); } catch { /* ignore */ }
+            }, 5 * 60 * 1000);
+            watchedDirs.set(dir, { fsw, pollTimer, ttlTimer });
+            return { ok: true };
+        } catch (e) {
+            return { ok: false, reason: String(e?.message || e) };
+        }
+    });
     // 用于修复：输入框内的本地贴纸选中后 Ctrl+C 报"文件不存在"。
     ipcMain.handle(CHANNEL_COPY_LOCAL_STICKER_IMAGE, async (_event, arg) => {
         const inputPaths = Array.isArray(arg)
             ? arg
             : (String(arg || '').trim() ? [String(arg).trim()] : []);
-        const paths = inputPaths.map(p => String(p || '').trim()).filter(Boolean).slice(0, 64);
+        const paths = inputPaths.map(p => String(p || '').trim()).filter(Boolean).slice(0, 500);
         if (!paths.length) {
             return { ok: false, reason: 'invalid-path' };
         }
         try {
-            // 统一校验文件存在
-            const existing = [];
-            for (const p of paths) {
-                try {
-                    const stat = await fs.stat(path.resolve(p));
-                    if (stat.isFile()) existing.push(path.resolve(p));
-                } catch { /* 跳过不存在的文件 */ }
-            }
+            // 统一校验文件存在（带 Thumb↔Ori 变体兜底，避免"选 3 张只复制 1 张/invalid-path"）
+            const existing = resolveExistingImageFiles(paths);
             if (!existing.length) {
                 return { ok: false, reason: 'invalid-path' };
             }
@@ -4769,14 +5096,8 @@ function installConfigIpc() {
             return { ok: false, reason: 'invalid-path' };
         }
         try {
-            // 全同步执行，避免 await 拖慢 startDrag 接管时机
-            const existing = [];
-            for (const p of inputPaths) {
-                try {
-                    const resolved = path.resolve(p);
-                    if (fsSync.statSync(resolved).isFile()) existing.push(resolved);
-                } catch { /* 跳过 */ }
-            }
+            // 全同步执行，避免 await 拖慢 startDrag 接管时机（带 Thumb↔Ori 变体兜底）
+            const existing = resolveExistingImageFiles(inputPaths);
             if (!existing.length) {
                 return { ok: false, reason: 'invalid-path' };
             }
@@ -4819,6 +5140,15 @@ function installConfigIpc() {
             const original = String(originalPath || '').trim();
             const base64 = String(thumbnailBase64 || '').trim();
             if (!original || !base64) return { ok: false, reason: 'invalid-input' };
+            // 原文件不存在（如已移动/改名），跳过写入，避免重建旧目录残留
+            try {
+                const origStat = await fs.stat(original);
+                if (!origStat.isFile() || origStat.size <= 0) {
+                    return { ok: false, reason: 'original-missing' };
+                }
+            } catch {
+                return { ok: false, reason: 'original-missing' };
+            }
             // 计算缩略图路径：原图同级 _thumbnails/ 目录下
             const dir = path.dirname(path.resolve(original));
             const thumbDir = path.join(dir, '_thumbnails');
@@ -5084,6 +5414,11 @@ function findIpcObject(value, predicate, depth = 0, seen = new WeakSet()) {
     return null;
 }
 
+// ================================================================
+// 二维码扫描 / 媒体查看器 / 媒体画中画（PiP）/ 内联媒体
+// 二维码扫描与结果处理；媒体查看器与画中画窗口的管理（创建、定位、
+// 状态同步、下载、保存、复制帧）；聊天内联媒体的下载与补全。
+// ================================================================
 function getInterfaceTweaksConfig() {
     if (!configCache) {
         loadConfig();
@@ -7451,6 +7786,10 @@ function pruneAutoReactionState(now = Date.now()) {
     }
 }
 
+// ================================================================
+// 自动回复 / 自动回应（戳一戳自动回戳、自动表情回应、自动气泡皮肤删除）
+// 监听聊天记录更新，根据配置自动执行戳一戳 / 表情回应等动作。
+// ================================================================
 async function processAutoReactionUpdates(browserWindow, context) {
     const events = {
         received: context.commandNames.has(POKE_RECEIVE_CMD),
@@ -7527,6 +7866,11 @@ async function processAutoReactionUpdates(browserWindow, context) {
     }
 }
 
+// ================================================================
+// 防撤回记录处理（撤回缓存 / 本地化 / 归档 / 恢复）
+// 撤回消息的完整处理：记录撤回内容、本地化图片/文件、归档缓存、
+// 提供撤回查看器的数据、防撤回记录恢复等。
+// ================================================================
 function isMsgRecord(value) {
     return Boolean(value && typeof value === 'object' && (value.msgId !== undefined || value.msgSeq !== undefined) && Array.isArray(value.elements));
 }
@@ -9533,6 +9877,11 @@ function queueFileRetry(browserWindow, record, plan) {
     }, RETRY_DELAY_MS);
 }
 
+// ================================================================
+// 消息修复 / 重试 / 重复发送（文件修复、重试发送、消息重复）
+// 负责修复 QQ 发送失败的文件（损坏图片/视频重编码、加密压缩）、
+// 为已发送消息创建副本并重发到目标会话的功能。
+// ================================================================
 function processMessageUpdates(browserWindow, context) {
     if (!isMsgInfoListUpdate(context)) {
         return;
@@ -10744,6 +11093,11 @@ async function retryFileRecord(browserWindow, record, plan, key) {
     });
 }
 
+// ================================================================
+// 原生发送拦截与全局安装（补丁入口）
+// 拦截 QQ 原生发送/请求，注入各功能处理；并在窗口创建 / 全部窗口
+// 上安装功能。start() 是插件主进程的启动入口。
+// ================================================================
 function handleNativeSend(browserWindow, channel, args) {
     if (!isNativeMainChannel(channel)) {
         return false;

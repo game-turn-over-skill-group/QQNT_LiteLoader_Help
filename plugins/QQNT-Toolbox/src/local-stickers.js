@@ -29,6 +29,8 @@ const DEFAULT_LOCAL_STICKER_CONFIG = Object.freeze({
     alwaysShowReloadOption: false,
     suggestionEnabled: true,
     viewerEnabled: false,
+    msgBatchSelectEnabled: true,
+    ensureOriginalOnCopy: true,
     telegramBotToken: '',
     ffmpegPath: '',
     tgsToGifPath: ''
@@ -86,9 +88,14 @@ function normalizeLocalStickerConfig(value, options = {}) {
         alwaysShowReloadOption: source.alwaysShowReloadOption === true,
         suggestionEnabled: source.suggestionEnabled !== false,
         viewerEnabled: source.viewerEnabled === true,
+        msgBatchSelectEnabled: source.msgBatchSelectEnabled !== false,
+        ensureOriginalOnCopy: source.ensureOriginalOnCopy !== false,
         telegramBotToken: String(source.telegramBotToken || '').trim().slice(0, 256),
         ffmpegPath: String(source.ffmpegPath || '').trim().slice(0, 4096),
-        tgsToGifPath: String(source.tgsToGifPath || '').trim().slice(0, 4096)
+        tgsToGifPath: String(source.tgsToGifPath || '').trim().slice(0, 4096),
+        // 调试日志配置（透传，renderer 侧实时控制 dlog）
+        debugLogEnabled: source.debugLogEnabled !== false,
+        debugLogLevel: source.debugLogLevel === 'info' ? 'info' : 'error'
     };
 }
 
@@ -594,6 +601,30 @@ async function rememberRecentSticker(rootPath, candidatePath, maximum = 60) {
             : { ok: false, reason: result.reason || 'recent-history-write-failed', detail: result.detail, code: result.code, paths: next });
 }
 
+// 删除到回收站（优先）：走 Electron shell.trashItem，文件/文件夹都能进回收站；
+// 环境无 electron（如独立测试）或回收站失败时回退永久删除，保证删除一定成功。
+// 返回 true 表示目标已被删除（无论进回收站还是永久删除），false 表示删除失败。
+async function trashPath(targetPath) {
+    try {
+        const electron = require('electron');
+        if (electron && typeof electron.shell?.trashItem === 'function') {
+            await electron.shell.trashItem(targetPath);
+            return true;
+        }
+    } catch { /* 回退永久删除 */ }
+    try {
+        const stat = await fs.lstat(targetPath);
+        if (stat.isDirectory()) {
+            await fs.rm(targetPath, { recursive: true, force: true });
+        } else {
+            await fs.unlink(targetPath);
+        }
+        return true;
+    } catch {
+        return false;
+    }
+}
+
 async function deleteLocalSticker(rootPath, candidatePath) {
     const configuredRoot = String(rootPath || '').trim();
     const candidate = String(candidatePath || '').trim();
@@ -613,7 +644,7 @@ async function deleteLocalSticker(rootPath, candidatePath) {
         if (!isPathInside(root, filePath)) {
             return { ok: false, reason: 'invalid-sticker-path' };
         }
-        await fs.unlink(absoluteCandidate);
+        await trashPath(absoluteCandidate);
     } catch {
         return { ok: false, reason: 'delete-failed' };
     }
@@ -645,31 +676,46 @@ async function deleteLocalStickerPack(rootPath, candidatePackPath) {
 
     const deletedPaths = [];
     let deletionFailed = false;
-    try {
+    // 优先：整个分组文件夹进回收站（一次操作，保留缩略图缓存等，可恢复）
+    // 仅当文件夹不是根目录本身时才走回收站
+    if (normalizePathKey(pack.dirPath) !== normalizePathKey(scanResult.rootPath)) {
+        // 删除前先收集贴纸绝对路径用于清理 recent（进回收站后 fs.stat 会失败）
         for (const sticker of pack.stickers) {
             const stickerPath = await resolveLocalStickerPath(scanResult.rootPath, sticker.path);
-            if (!stickerPath || path.dirname(stickerPath) !== pack.dirPath) {
-                throw new Error('invalid sticker path');
-            }
-            await fs.unlink(stickerPath);
-            deletedPaths.push(stickerPath);
+            if (stickerPath) deletedPaths.push(stickerPath);
         }
-        const metadataPath = path.join(pack.dirPath, 'sticker.json');
+        const trashed = await trashPath(pack.dirPath);
+        if (!trashed) {
+            deletionFailed = true;
+        }
+    } else {
+        // 分组目录就是根目录（防御）：回退逐个永久删除
         try {
-            const metadataStat = await fs.lstat(metadataPath);
-            if (metadataStat.isFile() && !metadataStat.isSymbolicLink()) {
-                await fs.unlink(metadataPath);
+            for (const sticker of pack.stickers) {
+                const stickerPath = await resolveLocalStickerPath(scanResult.rootPath, sticker.path);
+                if (!stickerPath || path.dirname(stickerPath) !== pack.dirPath) {
+                    throw new Error('invalid sticker path');
+                }
+                await fs.unlink(stickerPath);
+                deletedPaths.push(stickerPath);
             }
-        } catch (error) {
-            if (error?.code !== 'ENOENT') {
-                throw error;
+            const metadataPath = path.join(pack.dirPath, 'sticker.json');
+            try {
+                const metadataStat = await fs.lstat(metadataPath);
+                if (metadataStat.isFile() && !metadataStat.isSymbolicLink()) {
+                    await fs.unlink(metadataPath);
+                }
+            } catch (error) {
+                if (error?.code !== 'ENOENT') {
+                    throw error;
+                }
             }
+            if (normalizePathKey(pack.dirPath) !== normalizePathKey(scanResult.rootPath)) {
+                await fs.rmdir(pack.dirPath).catch(() => {});
+            }
+        } catch {
+            deletionFailed = true;
         }
-        if (normalizePathKey(pack.dirPath) !== normalizePathKey(scanResult.rootPath)) {
-            await fs.rmdir(pack.dirPath).catch(() => {});
-        }
-    } catch {
-        deletionFailed = true;
     }
 
     const deletedKeys = new Set(deletedPaths.map(normalizePathKey));
@@ -904,6 +950,58 @@ async function renameLocalSticker(rootPath, packDirPath, stickerPath, newLabel) 
     return { ok: true, label };
 }
 
+// 重命名分组：修改文件夹名 + 同步更新 sticker.json 的 label
+async function renameLocalStickerPack(rootPath, packDirPath, newName) {
+    const configuredRoot = String(rootPath || '').trim();
+    const candidatePack = String(packDirPath || '').trim();
+    const name = String(newName || '').trim().slice(0, 80);
+    if (!configuredRoot || !candidatePack || !name) {
+        return { ok: false, reason: 'invalid-pack' };
+    }
+    // 新名称不能包含路径分隔符
+    if (/[/\\:*?"<>|]/.test(name)) {
+        return { ok: false, reason: 'invalid-name', detail: '名称不能包含路径分隔符或特殊字符' };
+    }
+    const scanResult = await scanLocalStickerPacks(configuredRoot);
+    if (scanResult.status !== 'success') {
+        return { ok: false, reason: 'invalid-sticker-pack', msg: scanResult.msg };
+    }
+    const packKey = normalizePathKey(path.resolve(candidatePack));
+    const pack = scanResult.stickerPacks.find(value => normalizePathKey(value.dirPath) === packKey);
+    if (!pack || !isPathInside(scanResult.rootPath, pack.dirPath)) {
+        return { ok: false, reason: 'invalid-sticker-pack' };
+    }
+    const parentDir = path.dirname(pack.dirPath);
+    const newDirPath = path.join(parentDir, name);
+    // 检查新路径是否已存在
+    try {
+        await fs.stat(newDirPath);
+        return { ok: false, reason: 'target-exists', detail: '目标名称已存在，请换一个名称' };
+    } catch { /* 不存在，正常 */ }
+    // 重命名文件夹
+    try {
+        await fs.rename(pack.dirPath, newDirPath);
+    } catch (error) {
+        return { ok: false, reason: 'rename-failed', detail: error?.message || String(error) };
+    }
+    // 缩略图缓存可能因并发写入在旧路径重建目录，尝试清理残留
+    try {
+        await fs.rm(pack.dirPath, { recursive: true, force: true });
+    } catch { /* 旧目录已空或不存在则忽略 */ }
+    // 更新 sticker.json 的 label
+    const metadataPath = path.join(newDirPath, 'sticker.json');
+    try {
+        const current = await readBoundedJson(metadataPath, DEFAULT_SCAN_LIMITS.maxMetadataBytes);
+        const metadata = current && typeof current === 'object' && !Array.isArray(current) ? current : {};
+        await writeJsonAtomic(metadataPath, {
+            ...metadata,
+            label: name,
+            index: Number.isFinite(Number(metadata.index)) ? Number(metadata.index) : 0
+        });
+    } catch { /* 更新 label 失败返回 ok 但通知 */ }
+    return { ok: true, dirPath: newDirPath, label: name };
+}
+
 // 跨分组移动贴纸文件：把 stickerPath 从源分组移动到目标分组，
 // 并同步更新源/目标两个分组的 sticker.json（移除/追加对应条目）
 async function moveLocalStickerToPack(rootPath, packDirPath, stickerPath, targetPackDirPath) {
@@ -1107,6 +1205,7 @@ module.exports = {
     rememberRecentSticker,
     removeRecentSticker,
     renameLocalSticker,
+    renameLocalStickerPack,
     resolveLocalStickerPath,
     scanLocalStickerPacks,
     updateLocalStickerOrder,

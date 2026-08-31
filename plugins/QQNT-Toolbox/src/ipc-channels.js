@@ -43,6 +43,7 @@ const CHANNEL_UPDATE_LOCAL_STICKER_PACK_ORDER = 'qqnt-toolbox:update-local-stick
 const CHANNEL_UPDATE_LOCAL_STICKER_ORDER = 'qqnt-toolbox:update-local-sticker-order';
 const CHANNEL_MOVE_LOCAL_STICKER_TO_PACK = 'qqnt-toolbox:move-local-sticker-to-pack';
 const CHANNEL_RENAME_LOCAL_STICKER = 'qqnt-toolbox:rename-local-sticker';
+const CHANNEL_RENAME_LOCAL_STICKER_PACK = 'qqnt-toolbox:rename-local-sticker-pack';
 const CHANNEL_REMOVE_LOCAL_STICKER_FROM_RECENT = 'qqnt-toolbox:remove-local-sticker-from-recent';
 const CHANNEL_CLEAR_LOCAL_STICKER_RECENT = 'qqnt-toolbox:clear-local-sticker-recent';
 const CHANNEL_READ_LOCAL_STICKER_BLOB = 'qqnt-toolbox:read-local-sticker-blob';
@@ -131,6 +132,7 @@ module.exports = Object.freeze({
     CHANNEL_UPDATE_LOCAL_STICKER_ORDER,
     CHANNEL_MOVE_LOCAL_STICKER_TO_PACK,
     CHANNEL_RENAME_LOCAL_STICKER,
+    CHANNEL_RENAME_LOCAL_STICKER_PACK,
     CHANNEL_REMOVE_LOCAL_STICKER_FROM_RECENT,
     CHANNEL_CLEAR_LOCAL_STICKER_RECENT,
     CHANNEL_READ_LOCAL_STICKER_BLOB,

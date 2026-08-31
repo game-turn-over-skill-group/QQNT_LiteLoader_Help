@@ -394,7 +394,8 @@
     background: color-mix(in srgb, var(--qls-accent) 12%, transparent);
 }
 
-.qls-pack[data-active="true"]::after {
+/* 预选条（下划线）：跟随导航移动，标记即将进入的分组 */
+.qls-pack[data-preview="true"]::after {
     content: "";
     position: absolute;
     right: 5px;
@@ -484,6 +485,13 @@
 
 .qls-grid[data-dragging="true"] .qls-sticker {
     cursor: grabbing;
+}
+
+/* 拖拽进行中禁用贴纸位移/放大的过渡动画：
+   否则排序落位时每个贴纸都会滑 140ms，看起来像"缓慢过渡移动"、拖起来发肉。
+   松手后移除 data-dragging，悬停放大等过渡自动恢复。 */
+.qls-grid[data-dragging="true"] .qls-sticker {
+    transition: none !important;
 }
 
 .qls-reorder-ghost {

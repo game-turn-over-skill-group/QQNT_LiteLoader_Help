@@ -130,6 +130,21 @@
     min-height: 0;
 }
 
+/* 面板页：内容行固定高度，表单内部滚动（防止开关行多时跑到窗口外面看不到） */
+#qqnt-toolbox-local-sticker-manager .qlsm-panel-pane {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    min-height: 0;
+    overflow: hidden;
+}
+#qqnt-toolbox-local-sticker-manager .qlsm-panel-pane .qlsm-form {
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+    overflow-anchor: none;
+}
+
 #qqnt-toolbox-local-sticker-manager .qlsm-pane[hidden] {
     display: none;
 }

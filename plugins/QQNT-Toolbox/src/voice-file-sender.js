@@ -104,6 +104,12 @@ const LIBRARY_DURATION_BATCH_SIZE = 12;
 const libraryDurationRefreshes = new Map();
 let libraryIndexMutationTail = Promise.resolve();
 
+// ================================================================
+// 诊断记录与目录工具
+// 记录语音功能的关键动作（供诊断面板展示），以及插件数据目录 /
+// 临时目录 / 语音库目录 / 在线音源目录的解析。
+// ================================================================
+
 function recordDiagnostic(level, event, details = {}) {
     try {
         diagnosticRecorder?.(level, event, details);
@@ -678,6 +684,10 @@ async function writeLibraryIndex(index) {
     }
 }
 
+// ================================================================
+// 在线音源管理（在线音源库的导入 / 列表 / 删除 / 搜索 / 目录浏览）
+// 负责第三方在线音源（MusicFree 插件等）的导入与管理。
+// ================================================================
 async function listOnlineSources() {
     const directory = getOnlineSourceDir();
     await fs.mkdir(directory, { recursive: true });
@@ -1008,6 +1018,10 @@ async function runOnlineSourceAction(request = {}) {
  * source. Standard User API scripts only resolve audio URLs, so Toolbox also
  * provides a small catalogue layer for providers with stable public search.
  */
+// ================================================================
+// 在线音源搜索与目录浏览（内置搜索提供商 + 音乐目录列表）
+// 支持 kw/mg/kg/tx/wy 等内置提供商，以及 MusicFree 插件搜索。
+// ================================================================
 async function searchOnlineSource(options = {}) {
     const keyword = String(options.keyword || options.query || '').trim();
     if (!keyword && options.recommend !== true) {
@@ -1710,6 +1724,10 @@ function getOnlineAudioRequestHeaders(providerId = '') {
     };
 }
 
+// ================================================================
+// 在线音频下载与预览（解析音源 URL、下载音频文件、创建预览文件）
+// 除直接下载外，还支持转码 SILK 格式后用于 QQ 语音发送。
+// ================================================================
 async function createOnlineSourceAudioResolver(options = {}) {
     const directUrl = String(options.url || '').trim();
     if (directUrl) {
@@ -1837,6 +1855,11 @@ async function createOnlineAudioPreview(options = {}) {
     }
 }
 
+// ================================================================
+// 语音库索引与时长探测
+// 负责语音库的索引构建、条目读取、缺失时长的异步探测与持久化，
+// 以及语音预览文件的生成（WAV）。
+// ================================================================
 function createLibraryIndexLookup(index) {
     const itemsByPath = new Map();
     const convertedVoiceCandidates = new Map();
@@ -2206,6 +2229,10 @@ function getSilkDurationSeconds(silkResult) {
     return Math.max(1, Math.ceil(durationMs / 1000));
 }
 
+// ================================================================
+// 语音库条目管理（添加 / 删除 / 重命名 / 移动 / 文件夹创建）
+// 负责将本地音频文件导入语音库、管理文件/文件夹结构。
+// ================================================================
 async function addVoiceDataToLibrary(voiceData, metadata = {}) {
     await ensureLibraryDirs();
     const md5 = getBufferMd5(voiceData);
@@ -2932,6 +2959,12 @@ async function createCompatiblePttPlayback(browserWindow, sourcePath, ptt) {
     }
 }
 
+// ================================================================
+// 发送 PTT（语音消息）核心逻辑
+// 负责把本地音频 / 语音库条目 / 在线音频转成 QQ 语音（SILK）格式，
+// 并通过原生请求把 ptt 元素发送到聊天。含发送模式（转码/原样）、
+// 原生转发、生成消息唯一 ID、构造 QQ 缓存文件等。
+// ================================================================
 function normalizePeerText(value) {
     const text = String(value ?? '').trim();
     return text && text !== 'undefined' && text !== 'null' && text !== '0' ? text : '';
@@ -3783,6 +3816,11 @@ async function handleInjectedAction(browserWindow, action) {
     });
 }
 
+// ================================================================
+// 注入式 UI 调度（面板注入 / 动作处理 / 状态同步）
+// 负责把语音面板 UI 注入到 QQ 聊天窗口、处理面板发来的动作
+// （浏览文件、搜索、发送等），并把启用状态/曲库/预览等同步给面板。
+// ================================================================
 async function runInjectedUiLoop(browserWindow) {
     const state = getWindowState(browserWindow);
     if (!voiceFeatureEnabled || state.uiLoopRunning || !isVoiceUiHost(browserWindow)) {
